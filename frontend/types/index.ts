@@ -109,7 +109,7 @@ export interface OutOfStockInfo {
   model: string;
   colors: string[];
   sizes: string[];
-  data: { [color: string]: { [size: string]: number } }; // 개월 단위
+  data: { [color: string]: { [size: string]: number } }; // 일수 단위
 }
 
 // ─── 시즌 정보 (모델별) ───
