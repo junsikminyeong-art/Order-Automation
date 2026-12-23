@@ -1,327 +1,391 @@
-// lib/calculate.ts
-import { SalesItem, StockItem, InboundItem, OrderResult, CalcSettings, PackingInfo, OutOfStockInfo } from "../types";
-import { findSalesQty } from "./sales";
-import { findStockQty } from "./stock";
-import { findInboundQty } from "./inbound";
+import {
+  CellResult,
+  ModelResult,
+  ModelSetting,
+  OrderForm,
+  RemainSegment,
+  ResultRow,
+  StatEntry,
+} from '@/types';
+import { makeKey } from './parse';
 
-/**
- * 경과일 계산 (입고일 ~ 현재)
- */
-function getElapsedDays(inboundDate: Date): number {
-  const now = new Date();
-  const diff = now.getTime() - inboundDate.getTime();
-  return Math.max(1, Math.floor(diff / (1000 * 60 * 60 * 24))); // 최소 1일
+const dayOf = (y: number, m: number, d: number) =>
+  Math.round(Date.UTC(y, m - 1, d) / 86400000);
+const startOfMonth = (y: number, m: number) => dayOf(y, m, 1);
+const endOfMonth = (y: number, m: number) =>
+  Math.round(Date.UTC(y, m, 0) / 86400000);
+
+export function parseISO(s: string): number {
+  const [y, m, d] = s.split('-').map(Number);
+  return dayOf(y, m, d);
 }
 
-/**
- * 단위 반올림
- * 예: qty=274, unit=30 → 270
- * 예: qty=289, unit=30 → 300
- */
-function roundToUnit(qty: number, unit: number): number {
-  if (unit <= 0) return Math.round(qty);
-  const remainder = qty % unit;
-  const base = qty - remainder;
-  if (remainder >= unit / 2.5) {
-    return base + unit;
-  }
-  return base;
+export function dayToISO(day: number): string {
+  const d = new Date(day * 86400000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
 }
 
-/**
- * 특정 월이 시즌 기간인지 판별
- */
-function isInSeason(month: number, seasonStart: number, seasonEnd: number): boolean {
-  if (seasonStart <= seasonEnd) {
-    return month >= seasonStart && month <= seasonEnd;
-  }
-  return month >= seasonStart || month <= seasonEnd;
+function parseYM(s: string): { y: number; m: number } {
+  const [y, m] = s.split('-').map(Number);
+  return { y, m };
 }
 
-/**
- * 재고 시뮬레이션: startDate → endDate 까지 일별 재고 추적
- * - 매일 시즌/비시즌 일평균만큼 차감
- * - 입고 스케줄 도착일에 수량 추가
- * - 재고 0 이하면 0 유지
- */
-function simulateRemainingStock(
-  currentStock: number,
-  schedule: { date: Date; qty: number }[],
-  seasonDailyAvg: number,
-  offSeasonDailyAvg: number,
-  seasonStart: number,
-  seasonEnd: number,
-  startDate: Date,
-  endDate: Date
-): number {
-  let stock = currentStock;
-  const current = new Date(startDate);
-  current.setHours(0, 0, 0, 0);
-  const end = new Date(endDate);
-  end.setHours(0, 0, 0, 0);
+const ym = (y: number, m: number) => `${y}-${String(m).padStart(2, '0')}`;
 
-  while (current < end) {
-    for (const s of schedule) {
-      const d = new Date(s.date);
-      d.setHours(0, 0, 0, 0);
-      if (current.getTime() === d.getTime()) {
-        stock += s.qty;
-      }
+/** 진짜 오늘 날짜 (YYYY-MM-DD, 로컬 기준) */
+function realTodayStr(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** 기준 날짜가 속한(또는 직전) 시즌의 시작/종료 연도 */
+function seasonYears(dateStr: string, sm: number, em: number) {
+  const [y, m] = dateStr.split('-').map(Number);
+  let startYear: number;
+  let endYear: number;
+  if (sm > em) {
+    if (m >= sm) {
+      startYear = y;
+      endYear = y + 1;
+    } else {
+      startYear = y - 1;
+      endYear = y;
     }
-
-    const month = current.getMonth() + 1;
-    const avg = isInSeason(month, seasonStart, seasonEnd)
-      ? seasonDailyAvg
-      : offSeasonDailyAvg;
-    stock = Math.max(0, stock - avg);
-
-    current.setDate(current.getDate() + 1);
+  } else if (m >= sm && m <= em) {
+    startYear = y;
+    endYear = y;
+  } else if (m > em) {
+    startYear = y;
+    endYear = y;
+  } else {
+    startYear = y - 1;
+    endYear = y - 1;
   }
-
-  return Math.max(0, Math.round(stock));
+  return { startYear, endYear };
 }
 
-/**
- * 커버 기간 필요수량: startDate → endDate 까지 일별 필요량 합산
- */
-function calculateCoverNeed(
-  seasonDailyAvg: number,
-  offSeasonDailyAvg: number,
-  seasonStart: number,
-  seasonEnd: number,
-  startDate: Date,
-  endDate: Date
-): number {
-  let total = 0;
-  const current = new Date(startDate);
-  current.setHours(0, 0, 0, 0);
-  const end = new Date(endDate);
-  end.setHours(0, 0, 0, 0);
-
-  while (current < end) {
-    const month = current.getMonth() + 1;
-    total += isInSeason(month, seasonStart, seasonEnd)
-      ? seasonDailyAvg
-      : offSeasonDailyAvg;
-    current.setDate(current.getDate() + 1);
-  }
-
-  return Math.round(total);
-}
-
-/**
- * 발주수량 계산 — 핵심 로직
- *
- * 계산 흐름:
- * 1. 입고일 ~ 현재 경과일 산출
- * 2. 경과기간 동안 판매수량 → 1년 판매예상 환산
- * 3. 성장계수(기본 1.2배) 적용
- * 4. 현재 BMS 재고 차감
- * 5. 단위(기본 30개) 반올림
- * 6. 입고 후 재고가 거의 안 빠졌으면 발주 제외
- *
- * @param model       모델명 "TXP441"
- * @param colors      발주 요청 색상 배열 ["BLK", "CHC", ...]
- * @param sizes       사이즈 배열 ["28W/30L", "30W/30L", ...]
- * @param salesData   판매 데이터 (플랫 변환 완료)
- * @param stockData   BMS 재고 데이터
- * @param inboundData 최근입고 데이터
- * @param settings    계산 설정 (성장계수, 단위, 입고일 등)
- */
-export function calculateOrders(
-  model: string,
-  prefix: string,
-  colors: string[],
-  sizes: string[],
-  salesData: SalesItem[],
-  stockData: StockItem[],
-  inboundData: InboundItem[],
-  settings: CalcSettings,
-  packingUnits?: { [size: string]: number },
-  outOfStockData?: { [color: string]: { [size: string]: number } },
-  seasonType: "allseason" | "season" = "allseason",
-  seasonStart: number = 3,
-  seasonEnd: number = 10,
-  monthlySales: number[] = [],
-  inboundSchedule: { date: Date; model: string; color: string; size: string; qty: number }[] = []
-): OrderResult[] {
-  const results: OrderResult[] = [];
-  const elapsedDays = getElapsedDays(settings.inboundDate);
-
-  for (const color of colors) {
-    // ─── 제외 색상 체크 ───
-    if (settings.excludeColors.includes(color)) continue;
-
-    for (const size of sizes) {
-      // ─── 제외 사이즈 체크 ───
-      if (settings.excludeSizes.includes(size)) continue;
-
-      // ─── 1. 판매수량 조회 (ZZ 우선) ───
-      const sales = findSalesQty(salesData, model, color, size);
-
-      // ─── 2. BMS 재고 조회 (ZZ + 공용 합산) ───
-      const stockQty = findStockQty(stockData, model, color, size);
-
-      // ─── 3. 입고수량 조회 (ZZ 우선) ───
-      const inbound = findInboundQty(inboundData, model, color, size);
-
-      // ─── 4. 발주 제외 판단 ───
-      let skip = false;
-      let skipReason = "";
-
-      // 조건1: 판매수량이 최소 기준 이하
-      if (sales.qty <= settings.minSalesThreshold) {
-        skip = true;
-        skipReason = `판매수량 부족 (${sales.qty}개)`;
-      }
-
-      // ─── 5. 발주수량 계산 ───
-      let annualEstimate = 0;
-      let growthApplied = 0;
-      let orderQty = 0;
-      let remainingStock = stockQty;
-      let coverNeedValue = 0;
-      let seasonDailyAvg = 0;
-      let offSeasonDailyAvg = 0;
-
-      if (!skip) {
-        const outOfStockDays = outOfStockData?.[color]?.[size] ?? 0;
-
-        if (seasonType === "season") {
-          const seasonMonthIndices: number[] = [];
-          if (seasonStart <= seasonEnd) {
-            for (let m = seasonStart; m <= seasonEnd; m++) seasonMonthIndices.push(m - 1);
-          } else {
-            for (let m = seasonStart; m <= 12; m++) seasonMonthIndices.push(m - 1);
-            for (let m = 1; m <= seasonEnd; m++) seasonMonthIndices.push(m - 1);
-          }
-
-          const seasonMonthCount = seasonMonthIndices.length;
-          const nonSeasonMonthCount = 12 - seasonMonthCount;
-          const sDays = seasonMonthCount * 30;
-          const nsDays = nonSeasonMonthCount * 30;
-
-          const hasMonthlySales = monthlySales.length === 12 && monthlySales.some((v) => v > 0);
-
-          if (hasMonthlySales) {
-            const totalMonthly = monthlySales.reduce((a, b) => a + b, 0);
-            let seasonMonthlyTotal = 0;
-            for (const i of seasonMonthIndices) seasonMonthlyTotal += monthlySales[i];
-            const nonSeasonMonthlyTotal = totalMonthly - seasonMonthlyTotal;
-
-            const seasonRatio = totalMonthly > 0 ? seasonMonthlyTotal / totalMonthly : 1;
-            const nonSeasonRatio = totalMonthly > 0 ? nonSeasonMonthlyTotal / totalMonthly : 0;
-
-            const seasonSalesQty = sales.qty * seasonRatio;
-            const nonSeasonSalesQty = sales.qty * nonSeasonRatio;
-
-            const effectiveSeasonDays = Math.max(1, sDays - outOfStockDays);
-            seasonDailyAvg = seasonSalesQty / effectiveSeasonDays;
-            offSeasonDailyAvg = nsDays > 0 ? nonSeasonSalesQty / nsDays : 0;
-          } else {
-            const effectiveSeasonDays = Math.max(1, sDays - outOfStockDays);
-            seasonDailyAvg = sales.qty / effectiveSeasonDays;
-            offSeasonDailyAvg = 0;
-          }
-        } else {
-          // 사계절 상품
-          const totalSellingDays = settings.salesMonths * 30;
-          const effectiveSellingDays = Math.max(1, totalSellingDays - outOfStockDays);
-          const dailyAvg = sales.qty / effectiveSellingDays;
-          seasonDailyAvg = dailyAvg;
-          offSeasonDailyAvg = dailyAvg;
-        }
-
-        // ─── 재고 시뮬레이션: 오늘 → 발주 입고일 ───
-        const baseColor = color.replace(/^(ZZ|JP|KR|US|EU|CN|HK|TW)/i, "");
-        const relevantSchedule = inboundSchedule
-          .filter(ib => ib.model === model && ib.size === size &&
-            ib.color.replace(/^(ZZ|JP|KR|US|EU|CN|HK|TW)/i, "") === baseColor)
-          .map(ib => ({ date: ib.date, qty: ib.qty }));
-
-        remainingStock = simulateRemainingStock(
-          stockQty, relevantSchedule,
-          seasonDailyAvg, offSeasonDailyAvg,
-          seasonStart, seasonEnd,
-          new Date(), settings.orderDeliveryDate
-        );
-
-        // ─── 커버 기간 필요수량: 발주 입고일 → 커버 종료일 ───
-        coverNeedValue = calculateCoverNeed(
-          seasonDailyAvg, offSeasonDailyAvg,
-          seasonStart, seasonEnd,
-          settings.orderDeliveryDate, settings.coverEndDate
-        );
-
-        annualEstimate = coverNeedValue;
-        growthApplied = Math.round(coverNeedValue * settings.growthFactor);
-
-        const rawOrderQty = growthApplied - remainingStock;
-
-        // 단위 반올림
-        if (rawOrderQty > 0) {
-          const unit = packingUnits?.[size] ?? 1;
-          orderQty = roundToUnit(rawOrderQty, unit);
-        }
-
-        // 최소 발주수량 체크
-        if (orderQty > 0 && orderQty < settings.minOrderQty) {
-          orderQty = settings.minOrderQty;
-        }
-
-        // 계산 후에도 발주수량이 0이면 제외
-        if (orderQty <= 0) {
-          skip = true;
-          skipReason = "재고 충분 (발주수량 0)";
-        }
-      }
-
-            results.push({
-        fullCode: `${prefix}-${model}-${color}`,
-        model,
-        color,
-        size,
-        salesQty: sales.qty,
-        inboundQty: inbound.qty,
-        stockQty,
-        elapsedDays,
-        annualEstimate: Math.round(annualEstimate),
-        growthApplied: Math.round(growthApplied),
-        orderQty,
-        skip,
-        skipReason,
-        outOfStockDays: outOfStockData?.[color]?.[size] ?? 0,
-        packingUnit: packingUnits?.[size] ?? 1,
-        remainingStockAtDelivery: remainingStock,
-        coverNeed: coverNeedValue,
-        seasonDailyAvg: skip ? 0 : seasonDailyAvg,
-        offSeasonDailyAvg: skip ? 0 : offSeasonDailyAvg,
-      });
-    }
-  }
-
-  return results;
-}
-
-/**
- * 기본 설정값
- */
-export function getDefaultSettings(inboundDate: Date): CalcSettings {
-  const deliveryDate = new Date();
-  deliveryDate.setMonth(deliveryDate.getMonth() + 1);
-  const coverEnd = new Date(deliveryDate);
-  coverEnd.setMonth(coverEnd.getMonth() + 12);
-
+/** 발주 대상 기본값 = 판매기간 종료일 시즌의 다음 시즌 */
+export function targetFor(periodEnd: string, sm: number, em: number) {
+  const { startYear, endYear } = seasonYears(periodEnd, sm, em);
   return {
-    inboundDate,
-    growthFactor: 1.2,
-    minOrderQty: 0,
-    excludeColors: [],
-    excludeSizes: [],
-    minSalesThreshold: 0,
-    orderMonths: 12,
-    salesMonths: 12,
-    orderDeliveryDate: deliveryDate,
-    coverEndDate: coverEnd,
+    targetStart: ym(startYear + 1, sm),
+    targetEnd: ym(endYear + 1, em),
   };
+}
+
+/** 특정 날짜가 속한(또는 직전) 시즌의 시작일(YYYY-MM-DD) */
+export function seasonStartOf(dateStr: string, sm: number, em: number): string {
+  const { startYear } = seasonYears(dateStr, sm, em);
+  return dayToISO(startOfMonth(startYear, sm));
+}
+
+// 패킹 단위 기본값은 모든 사이즈 1 (필요하면 화면에서 직접 변경)
+export function defaultPack(_size: string): number {
+  return 1;
+}
+
+/** 시즌 월이 1~12 사이 정수로 입력됐는지 */
+export function validSeason(sm: number, em: number): boolean {
+  const ok = (n: number) => Number.isInteger(n) && n >= 1 && n <= 12;
+  return ok(sm) && ok(em);
+}
+
+// 시즌·발주 대상은 임의 기본값 없이 빈칸(0 / '')으로 두고 사용자가 직접 입력한다.
+export function defaultSetting(_periodEnd: string, sizes: string[]): ModelSetting {
+  const pack: Record<string, number> = {};
+  sizes.forEach((s) => (pack[s] = defaultPack(s)));
+  return {
+    seasonStart: 0,
+    seasonEnd: 0,
+    targetStart: '',
+    targetEnd: '',
+    pack,
+  };
+}
+
+/**
+ * start~end 중 재고 <= 0 인 날 수.
+ * - 기록은 변동이 있는 날만 있으므로, 다음 기록 전까지 직전 값이 이어진다고 본다.
+ * - 첫 기록 이전은 변동이 없던 기간이므로 재고가 있었던 것으로 보고 품절로 세지 않는다.
+ */
+function countOosDays(
+  recs: { day: number; qty: number }[],
+  start: number,
+  end: number
+): number {
+  let stock: number | null = null;
+  let i = 0;
+  let days = 0;
+  for (let d = start; d <= end; d++) {
+    while (i < recs.length && recs[i].day <= d) {
+      stock = recs[i].qty;
+      i++;
+    }
+    if (stock !== null && stock <= 0) days++;
+  }
+  return days;
+}
+
+/** 입고 반영 계산용: 키별 입고 목록 */
+export type InboundMap = Map<string, { day: number; qty: number }[]>;
+
+const inSeasonMonth = (month: number, sm: number, em: number) =>
+  sm <= em ? month >= sm && month <= em : month >= sm || month <= em;
+
+/**
+ * 중간 입고 반영용 타임라인: 오늘 다음 날 ~ 발주 대상 시작 전날.
+ * 시즌 월에만 판매가 일어나고(비수기는 0), 오늘이 속한 시즌은 x1.0, 그 이후 시즌은 x성장계수.
+ */
+function buildTimeline(st: ModelSetting, growth: number) {
+  const today = parseISO(realTodayStr());
+  const ts = parseYM(st.targetStart);
+  const targetStartDay = startOfMonth(ts.y, ts.m);
+  const { endYear } = seasonYears(realTodayStr(), st.seasonStart, st.seasonEnd);
+  const curSeasonEnd = endOfMonth(endYear, st.seasonEnd);
+  const fac: number[] = [];
+  let seasonDays = 0;
+  for (let d = today + 1; d < targetStartDay; d++) {
+    const month = new Date(d * 86400000).getUTCMonth() + 1;
+    if (!inSeasonMonth(month, st.seasonStart, st.seasonEnd)) {
+      fac.push(0);
+      continue;
+    }
+    seasonDays++;
+    fac.push(d <= curSeasonEnd ? 1 : growth);
+  }
+  // 구간별 내역: 연속된 시즌 일자 중 계수가 같은 것끼리 묶는다
+  const segments: RemainSegment[] = [];
+  let weighted = 0;
+  for (let i = 0; i < fac.length; i++) {
+    const f = fac[i];
+    if (!f) continue;
+    weighted += f;
+    const d = today + 1 + i;
+    const last = segments[segments.length - 1];
+    if (last && last.factor === f && parseISO(last.to) === d - 1) {
+      last.to = dayToISO(d);
+      last.days++;
+    } else {
+      segments.push({ from: dayToISO(d), to: dayToISO(d), days: 1, factor: f });
+    }
+  }
+  return { today, targetStartDay, fac, seasonDays, weighted, segments };
+}
+
+export interface Period {
+  start: string; // YYYY-MM-DD
+  end: string; // YYYY-MM-DD
+}
+
+export function calculateModel(
+  form: OrderForm,
+  model: string,
+  st: ModelSetting,
+  period: Period | null,
+  growth: number,
+  stock: Map<string, number>,
+  sales: Map<string, number> | null,
+  stats: Map<string, StatEntry>,
+  inbound: InboundMap | null = null
+): ModelResult {
+  const ts = parseYM(st.targetStart);
+  const te = parseYM(st.targetEnd);
+  const targetDays = endOfMonth(te.y, te.m) - startOfMonth(ts.y, ts.m) + 1;
+
+  if (!sales || !period) {
+    return {
+      model,
+      setting: st,
+      periodStart: period?.start ?? '',
+      periodEnd: period?.end ?? '',
+      periodDays: 0,
+      remainDays: 0,
+      remainFrom: '',
+      remainTo: '',
+      targetDays,
+      growth,
+      rows: [],
+      skipped: '판매수량 파일 없음',
+    };
+  }
+
+  const startDay = parseISO(period.start);
+  const endDay = parseISO(period.end);
+  const periodDays = endDay - startDay + 1;
+  const tlAll = buildTimeline(st, growth);
+  const tl = inbound ? tlAll : null;
+  const segs = tlAll.segments;
+  const rr = {
+    days: tlAll.seasonDays,
+    from: segs.length > 0 ? segs[0].from : '',
+    to: segs.length > 0 ? segs[segs.length - 1].to : '',
+  };
+  const remainDays = rr.days;
+
+  const base: ModelResult = {
+    model,
+    setting: st,
+    periodStart: period.start,
+    periodEnd: period.end,
+    periodDays,
+    remainDays,
+    remainFrom: rr.from,
+    remainTo: rr.to,
+    remainWeighted: tlAll.weighted,
+    remainSegments: segs,
+    targetDays,
+    growth,
+    rows: [],
+  };
+  if (periodDays <= 0) return { ...base, skipped: '판매 기간 오류' };
+  if (targetDays <= 0) return { ...base, skipped: '발주 대상 기간 오류' };
+
+  const rows: ResultRow[] = [];
+  for (const fr of form.rows.filter((r) => r.model === model)) {
+    const sizeCols = form.blocks[fr.block].sizeCols;
+    const cells: Record<string, CellResult | null> = {};
+    for (const { size } of sizeCols) {
+      const key = makeKey(fr.model, fr.color, size);
+      if (!stock.has(key) && !sales.has(key)) {
+        cells[size] = null;
+        continue;
+      }
+      const cur = stock.get(key) ?? 0;
+      const qty = sales.get(key) ?? 0;
+      const e = stats.get(key);
+      const recs = e ? (e.zz.length > 0 ? e.zz : e.common) : undefined;
+
+      let oos: number;
+      let note: string | undefined;
+      if (recs && recs.length > 0) {
+        oos = countOosDays(recs, startDay, endDay);
+      } else {
+        oos = cur <= 0 ? periodDays : 0;
+        note = '통계지원 기록 없음';
+      }
+      const soldDays = periodDays - oos;
+      const pack = st.pack[size] > 0 ? st.pack[size] : defaultPack(size);
+
+      if (soldDays <= 0) {
+        cells[size] = {
+          stock: cur,
+          qty,
+          oosDays: oos,
+          soldDays: 0,
+          daily: null,
+          forecastRemain: null,
+          leftover: null,
+          nextForecast: null,
+          need: null,
+          pack,
+          order: 0,
+          status: 'check',
+          note: recs && recs.length > 0
+            ? `판매일수 0 (${e && e.zz.length > 0 ? 'ZZ' : '공용'} 이력 ${recs.length}건: ${dayToISO(recs[0].day)}=${recs[0].qty} ~ ${dayToISO(recs[recs.length - 1].day)}=${recs[recs.length - 1].qty}, 기간 ${period.start}~${period.end})`
+            : '확인필요(이력 없음)',
+        };
+        continue;
+      }
+      const daily = qty / soldDays;
+
+      // ----- 중간 입고 반영 방식: 시즌 월만 소진, 입고일에 재고 가산, 재고는 0 아래로 안 내려감 -----
+      if (tl && inbound) {
+        const byDay = new Map<number, number>();
+        const used: { day: number; qty: number }[] = [];
+        let s = cur;
+        for (const r of inbound.get(key) ?? []) {
+          if (r.day < tl.today || r.day >= tl.targetStartDay) continue;
+          used.push(r);
+          if (r.day === tl.today) s += r.qty;
+          else byDay.set(r.day, (byDay.get(r.day) ?? 0) + r.qty);
+        }
+        let demand = 0;
+        let short = 0;
+        let firstShort = -1;
+        let lastShort = -1;
+        for (let i = 0; i < tl.fac.length; i++) {
+          const d = tl.today + 1 + i;
+          const add = byDay.get(d);
+          if (add) s += add;
+          const f = tl.fac[i];
+          if (!f) continue;
+          const sell = daily * f;
+          demand += sell;
+          if (s >= sell) s -= sell;
+          else {
+            short++;
+            if (firstShort < 0) firstShort = d;
+            lastShort = d;
+            s = 0;
+          }
+        }
+        const nf = daily * targetDays * growth;
+        const nd = nf - s;
+        const od = nd > 1e-9 ? Math.ceil(nd / pack - 1e-9) * pack : 0;
+        used.sort((a, b) => a.day - b.day);
+        const parts: string[] = [];
+        if (used.length > 0)
+          parts.push(
+            '중간입고 ' +
+              used.map((u) => `+${u.qty}(${dayToISO(u.day)})`).join(', ')
+          );
+        if (short > 0)
+          parts.push(
+            `입고 전 품절 약 ${short}일 예상(${dayToISO(firstShort)}~${dayToISO(lastShort)})`
+          );
+        if (note) parts.push(note);
+        cells[size] = {
+          stock: cur,
+          qty,
+          oosDays: oos,
+          soldDays,
+          daily,
+          forecastRemain: demand,
+          leftover: s,
+          nextForecast: nf,
+          need: nd,
+          pack,
+          order: od,
+          status: 'ok',
+          note: parts.length > 0 ? parts.join(' / ') : undefined,
+        };
+        continue;
+      }
+
+      // 시즌 구간별 계수 반영: 올해 시즌 ×1.0, 다음 시즌 ×성장계수
+      const forecastRemain = daily * tlAll.weighted;
+      // 남는 재고: 마이너스면 "시즌 끝나기 전에 부족해질 양" (표시용)
+      const leftover = cur - forecastRemain;
+      const nextForecast = daily * targetDays * growth;
+      // 부족분(마이너스)은 이미 놓친 판매이므로 발주에 더하지 않고, 플러스만 차감한다
+      const usable = Math.max(0, leftover);
+      const need = nextForecast - usable;
+      const order = need > 1e-9 ? Math.ceil(need / pack - 1e-9) * pack : 0;
+      cells[size] = {
+        stock: cur,
+        qty,
+        oosDays: oos,
+        soldDays,
+        daily,
+        forecastRemain,
+        leftover,
+        nextForecast,
+        need,
+        pack,
+        order,
+        status: 'ok',
+        note,
+      };
+    }
+    rows.push({
+      rowIndex: fr.rowIndex,
+      block: fr.block,
+      code: fr.code,
+      color: fr.color,
+      cells,
+    });
+  }
+  return { ...base, rows };
 }

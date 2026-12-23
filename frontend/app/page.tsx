@@ -1,1499 +1,2243 @@
-"use client";
+'use client';
 
-import Sidebar from "../components/Sidebar";
-import { saveResultToCloud } from "../lib/firebase";
-import { SavedResult } from "../types";
-import { useState } from "react";
-import * as XLSX from "xlsx";
-import FileDrop from "../components/FileDrop";
-import MultiFileDrop from "../components/MultiFileDrop";
-import Report from "../components/Report";
-import { parseSalesData } from "../lib/sales";
-import { parseStockData } from "../lib/stock";
-import { parseInboundData } from "../lib/inbound";
-import { calculateOutOfStock } from "../lib/stockHistory";
-import { calculateOrders, getDefaultSettings } from "../lib/calculate";
-import { exportOrderExcel } from "../lib/export";
-import { isSizeHeader } from "../lib/utils";
-import { SalesItem, StockItem, InboundItem, OrderResult, PackingInfo, OutOfStockInfo, SeasonInfo } from "../types";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  startTransition,
+} from 'react';
+import * as XLSX from 'xlsx';
+import { readAoa } from '@/lib/excel';
+import { parseInbound } from '@/lib/inbound';
+import {
+  detectModelFromFileName,
+  parseOrderForm,
+  parseSales,
+  parseStats,
+  parseStock,
+} from '@/lib/parse';
+import {
+  InboundMap,
+  Period,
+  calculateModel,
+  dayToISO,
+  defaultSetting,
+  parseISO,
+  targetFor,
+  validSeason,
+} from '@/lib/calculate';
+import { exportWorkbook } from '@/lib/export';
+import {
+  fetchSales,
+  fetchStats,
+  fetchStock,
+  pruneSales,
+} from '@/lib/bmsApi';
+import {
+  CellResult,
+  InboundFile,
+  ModelResult,
+  ModelSetting,
+  OrderForm,
+  StatEntry,
+} from '@/types';
+import IronChatbot from '@/components/IronChatbot';
+import FeedbackButton from '@/components/FeedbackButton';
 
-export default function Home() {
-  // ─── 파일 상태 ───
-  const [salesFiles, setSalesFiles] = useState<File[]>([]);
-  const [stockFile, setStockFile] = useState<File | null>(null);
-  const [inFiles, setInFiles] = useState<File[]>([]);
-  const [orderFile, setOrderFile] = useState<File | null>(null);
+interface SalesFile {
+  name: string;
+  model: string;
+  start: string;
+  end: string;
+  aoa: any[][];
+}
+interface NamedAoa {
+  name: string;
+  aoa: any[][];
+}
+interface AlertInfo {
+  title: string;
+  lines: string[];
+  items?: string[];
+  example?: string;
+  focusIdx?: number;
+}
+type Mode = 'api' | 'excel';
 
-  // ─── 입고일 (파일별) ───
-  const [inDates, setInDates] = useState<string[]>([]);
-    const [noInbound, setNoInbound] = useState(false);
+const pad = (n: number) => String(n).padStart(2, '0');
+const fmtDate = (d: Date) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const todayStr = () => fmtDate(new Date());
+const yesterdayStr = () => {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  return fmtDate(d);
+};
+const diffDays = (a: string, b: string) =>
+  Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 
-  // ─── 계산 설정 ───
-  const [growthFactor, setGrowthFactor] = useState<number>(1.2);
-  const [orderMonths, setOrderMonths] = useState<number>(12);
-  const [salesMonths, setSalesMonths] = useState<number>(12);
-  const [orderDeliveryDate, setOrderDeliveryDate] = useState<string>("");
-  const [coverEndDate, setCoverEndDate] = useState<string>("");
+const addDaysStr = (s: string, n: number) => {
+  const d = new Date(`${s}T00:00:00`);
+  d.setDate(d.getDate() + n);
+  return fmtDate(d);
+};
 
-  // ─── 패킹 단위 ───
-  const [packingInfos, setPackingInfos] = useState<PackingInfo[]>([]);
+/** 품절이력 조회 기본 기간: 판매 시작 60일 전 ~ 판매 종료 (최대 365일) */
+const OOS_LEAD_DAYS = 60;
+const autoOosPeriod = (p: { start: string; end: string }) => {
+  if (!p.start || !p.end) return { start: '', end: '' };
+  let start = addDaysStr(p.start, -OOS_LEAD_DAYS);
+  const minStart = addDaysStr(p.end, -365);
+  if (start < minStart) start = minStart;
+  return { start, end: p.end };
+};
 
-  // ─── 품절기간 ───
-  const [outOfStockInfos, setOutOfStockInfos] = useState<OutOfStockInfo[]>([]);
+type OosPeriod = { start: string; end: string; manual: boolean };
 
-    // ─── 시즌 정보 ───
-  const [seasonInfos, setSeasonInfos] = useState<SeasonInfo[]>([]);
+const nextPaint = () => new Promise<void>((r) => setTimeout(r, 40));
 
-  // ─── 메모 ───
-  const [memo, setMemo] = useState("");
+const normalizeModel = (v: string) => {
+  const s = v.trim().toUpperCase();
+  const parts = s.split('-');
+  if (parts.length >= 2 && parts[0] === 'CQ') return parts[1];
+  return s;
+};
 
-  // ─── 보고서 ───
-  const [showReport, setShowReport] = useState(false);
+const defaultPeriod = (fileName: string) => {
+  const m = fileName.match(/(20\d{2})(\d{2})(\d{2})/);
+  const end = m ? `${m[1]}-${m[2]}-${m[3]}` : todayStr();
+  // 시작일은 임의 기본값 없이 비워 두고 직접 입력하게 한다
+  return { start: '', end };
+};
 
-    // ─── 저장 ───
-  const [saveTrigger, setSaveTrigger] = useState(0);
+/* ---------- 발주양식 템플릿 ---------- */
 
-    // ─── 현재 사용자 ───
-  const [currentUser, setCurrentUser] = useState("최준식");
+const TEMPLATE_SIZES = [
+  '28W/30L', '30W/30L', '30W/32L', '32W/30L', '32W/32L', '32W/34L',
+  '34W/30L', '34W/32L', '34W/34L', '36W/30L', '36W/32L', '36W/34L',
+  '36W/36L', '38W/30L', '38W/32L', '38W/34L', '38W/36L', '40W/30L',
+  '40W/32L', '40W/34L', '42W/30L', '42W/32L',
+];
+const TEMPLATE_CODES = ['CQ-TXP441-ZZBLK', 'CQ-TXP441-ZZCHC', 'CQ-TXP441-ZZNVY'];
 
-    // ─── 저장된 결과 보기 모드 ───
-  const [viewingMode, setViewingMode] = useState(false);
-  const [viewingName, setViewingName] = useState("");
+function downloadTemplate() {
+  const aoa: any[][] = [
+    ['Color', ...TEMPLATE_SIZES],
+    ...TEMPLATE_CODES.map((c) => [c]),
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{ wch: 22 }, ...TEMPLATE_SIZES.map(() => ({ wch: 9 }))];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+  XLSX.writeFile(wb, '발주양식.xlsx');
+}
 
-  // ─── 결과 상태 ───
-  const [results, setResults] = useState<OrderResult[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string>("");
+/* ---------- 스타일 ---------- */
 
-  // ─── 파싱 요약 ───
-  const [summary, setSummary] = useState<{
-    sales: number;
-    stock: number;
-    inbound: number;
-    orders: number;
-  } | null>(null);
+const CYAN = '#22d3ee';
+const GOLD = '#a5f3fc';
+const RED = '#ef4444';
 
-    // ─── TIP 팝업 ───
-  const [showTip, setShowTip] = useState(false);
+const panel =
+  'fx-panel relative rounded-xl border border-cyan-500/30 bg-[#04202b]/80 shadow-[0_0_18px_rgba(34,211,238,0.14),inset_0_0_28px_rgba(34,211,238,0.07)]';
 
-  const canCalculate =
-    salesFiles.length > 0 &&
-    stockFile &&
-    orderFile &&
-    orderDeliveryDate &&
-    coverEndDate;
+const inputCls =
+  'rounded-md border border-cyan-500/30 bg-slate-950/80 px-2 py-1 text-sm text-cyan-100 outline-none focus:border-cyan-500 [color-scheme:dark]';
 
-  // ─── 발주 요청 파일 업로드 시 즉시 파싱 ───
-    const handleOrderFileChange = async (file: File | null) => {
-    setOrderFile(file);
-    setPackingInfos([]);
-    setOutOfStockInfos([]);
+const bgStyle: React.CSSProperties = {
+  backgroundColor: '#01111a',
+  backgroundImage: `
+    radial-gradient(circle at 50% 12%, rgba(34,211,238,0.20), transparent 55%),
+    radial-gradient(ellipse at 10% 100%, rgba(8,145,178,0.18), transparent 50%),
+    radial-gradient(ellipse at 90% 100%, rgba(34,211,238,0.10), transparent 50%),
+    radial-gradient(ellipse at 50% 40%, transparent 30%, rgba(1,17,26,0.92) 100%),
+    repeating-linear-gradient(0deg, rgba(34,211,238,0.055) 0px, rgba(34,211,238,0.055) 1px, transparent 1px, transparent 4px),
+    linear-gradient(rgba(34,211,238,0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(34,211,238,0.04) 1px, transparent 1px)`,
+  backgroundSize:
+    '100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 4px, 48px 48px, 48px 48px',
+  willChange: 'transform',
+  transform: 'translateZ(0)',
+};
 
-    if (!file) return;
+/* ---------- 공용 UI ---------- */
 
-    try {
-      const wb = await readWorkbook(file);
-      const requests = parseOrderRequest(wb);
+const Corners = memo(function Corners({
+  color = 'border-cyan-500',
+}: {
+  color?: string;
+}) {
+  const c = `pointer-events-none absolute h-3 w-3 ${color}`;
+  return (
+    <>
+      <span className={`${c} -left-px -top-px border-l-2 border-t-2`} />
+      <span className={`${c} -right-px -top-px border-r-2 border-t-2`} />
+      <span className={`${c} -bottom-px -left-px border-b-2 border-l-2`} />
+      <span className={`${c} -bottom-px -right-px border-b-2 border-r-2`} />
+    </>
+  );
+});
 
-      // 패킹단위 초기화
-      const infos: PackingInfo[] = requests.map((req) => ({
-        model: req.model,
-        sizes: req.sizes,
-        units: req.sizes.reduce((acc, size) => {
-          acc[size] = 30;
-          return acc;
-        }, {} as { [size: string]: number }),
-      }));
-      setPackingInfos(infos);
+function HudAlert({
+  info,
+  onClose,
+}: {
+  info: AlertInfo;
+  onClose: () => void;
+}) {
+  const btnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    btnRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Enter') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
-      // 품절기간 초기화 (전부 0개월)
-      const oosInfos: OutOfStockInfo[] = requests.map((req) => ({
-        model: req.model,
-        colors: req.colors,
-        sizes: req.sizes,
-        data: req.colors.reduce((acc, color) => {
-          acc[color] = req.sizes.reduce((sAcc, size) => {
-            sAcc[size] = 0;
-            return sAcc;
-          }, {} as { [size: string]: number });
-          return acc;
-        }, {} as { [color: string]: { [size: string]: number } }),
-      }));
-      setOutOfStockInfos(oosInfos);
-            // 시즌 정보 초기화 (기본: 사계절)
-      const sInfos: SeasonInfo[] = requests.map((req) => ({
-        model: req.model,
-        type: "allseason" as const,
-        seasonStart: 3,
-        seasonEnd: 10,
-        salesMonths: 12,
-        monthlySales: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      }));
-      setSeasonInfos(sInfos);
-    } catch (err) {
-      console.error("발주 요청 파일 파싱 오류:", err);
-    }
-  };
-
-  // ─── 특정 모델의 전체 사이즈 패킹단위 일괄 변경 ───
-  const updateAllUnits = (modelIndex: number, value: number) => {
-    setPackingInfos((prev) => {
-      const updated = [...prev];
-      const info = { ...updated[modelIndex] };
-      info.units = { ...info.units };
-      for (const size of info.sizes) {
-        info.units[size] = value;
-      }
-      updated[modelIndex] = info;
-      return updated;
-    });
-  };
-
-  // ─── 특정 사이즈 패킹단위 개별 변경 ───
-  const updateSizeUnit = (modelIndex: number, size: string, value: number) => {
-    setPackingInfos((prev) => {
-      const updated = [...prev];
-      const info = { ...updated[modelIndex] };
-      info.units = { ...info.units, [size]: value };
-      updated[modelIndex] = info;
-      return updated;
-    });
-  };
-
-    // ─── 품절기간: 전체 일괄 변경 ───
-  const updateAllOOS = (modelIndex: number, value: number) => {
-    setOutOfStockInfos((prev) => {
-      const updated = [...prev];
-      const info = { ...updated[modelIndex] };
-      info.data = { ...info.data };
-      for (const color of info.colors) {
-        info.data[color] = { ...info.data[color] };
-        for (const size of info.sizes) {
-          info.data[color][size] = value;
-        }
-      }
-      updated[modelIndex] = info;
-      return updated;
-    });
-  };
-
-  // ─── 품절기간: 색상별 일괄 변경 ───
-  const updateColorOOS = (modelIndex: number, color: string, value: number) => {
-    setOutOfStockInfos((prev) => {
-      const updated = [...prev];
-      const info = { ...updated[modelIndex] };
-      info.data = { ...info.data };
-      info.data[color] = { ...info.data[color] };
-      for (const size of info.sizes) {
-        info.data[color][size] = value;
-      }
-      updated[modelIndex] = info;
-      return updated;
-    });
-  };
-
-  // ─── 품절기간: 개별 변경 ───
-  const updateSizeOOS = (modelIndex: number, color: string, size: string, value: number) => {
-    setOutOfStockInfos((prev) => {
-      const updated = [...prev];
-      const info = { ...updated[modelIndex] };
-      info.data = { ...info.data };
-      info.data[color] = { ...info.data[color], [size]: value };
-      updated[modelIndex] = info;
-      return updated;
-    });
-  };
-
-  // ─── 저장된 결과 불러오기 ───
-  const handleLoadSaved = (saved: SavedResult) => {
-    setResults(saved.results);
-    setSummary(saved.summary);
-    setMemo(saved.memo || "");
-    setOrderMonths(saved.orderMonths || 12);
-    setGrowthFactor(saved.growthFactor || 1.2);
-    setViewingMode(true);
-    setViewingName(saved.name);
-  };
-
-    // ─── 뒤로가기 (메인 화면으로) ───
-  const handleBack = () => {
-    setViewingMode(false);
-    setViewingName("");
-    setResults(null);
-    setSummary(null);
-  };
-
-  // ─── 결과 저장 ───
-  const handleSaveResult = async () => {
-    if (!results || !summary) return;
-
-    const name = prompt("저장할 이름을 입력하세요 (예: 20260805)");
-    if (!name) return;
-
-    try {
-            await saveResultToCloud({
-        userName: currentUser,
-        name,
-        savedAt: new Date().toLocaleString("ko-KR"),
-        results,
-        growthFactor,
-        orderMonths,
-        memo,
-        summary,
-      });
-      setSaveTrigger((prev) => prev + 1);
-      alert(`"${name}" 저장 완료!`);
-    } catch (err) {
-      console.error("저장 실패:", err);
-      alert("저장에 실패했습니다.");
-    }
-  };
-
-  // ─── 발주 계산 실행 ───
-  const handleCalculate = async () => {
-    if (salesFiles.length === 0 || !stockFile || !orderFile) return;
-
-    setLoading(true);
-    setError("");
-    setResults(null);
-    setSummary(null);
-
-    try {
-      const [salesWorkbooks, stockWb, inboundWorkbooks, orderWb] = await Promise.all([
-        Promise.all(salesFiles.map((f) => readWorkbook(f))),
-        readWorkbook(stockFile),
-        Promise.all(inFiles.map((f) => readWorkbook(f))),
-        readWorkbook(orderFile),
-      ]);
-
-      const salesData: SalesItem[] = [];
-      salesWorkbooks.forEach((wb, i) => {
-        salesData.push(...parseSalesData(wb, salesFiles[i].name));
-      });
-
-      const stockData: StockItem[] = parseStockData(stockWb);
-
-      // ─── 최근 입고 파싱 ───
-      const inboundData: InboundItem[] = [];
-      const inboundDateMap = new Map<string, Date>();
-
-      inboundWorkbooks.forEach((wb, i) => {
-        const items = parseInboundData(wb);
-        inboundData.push(...items);
-
-        const fileDate = new Date(inDates[i]);
-        items.forEach((item) => {
-          if (item.modelGroup) {
-            inboundDateMap.set(item.modelGroup, fileDate);
-          }
-        });
-      });
-
-      const orderRequests = parseOrderRequest(orderWb);
-
-      // ─── 입고 스케줄 구축 (날짜별) ───
-      const inboundScheduleAll: { date: Date; model: string; color: string; size: string; qty: number }[] = [];
-      inboundWorkbooks.forEach((wb, i) => {
-        const items = parseInboundData(wb);
-        const fileDate = new Date(inDates[i]);
-        for (const item of items) {
-          if (item.qty > 0) {
-            inboundScheduleAll.push({
-              date: fileDate,
-              model: item.modelGroup,
-              color: item.color,
-              size: item.size,
-              qty: item.qty,
-            });
-          }
-        }
-      });
-
-      const allResults: OrderResult[] = [];
-
-      for (const request of orderRequests) {
-        const modelDate = inboundDateMap.get(request.model) || new Date();
-
-        const settings = getDefaultSettings(modelDate);
-        settings.growthFactor = growthFactor;
-        settings.orderMonths = orderMonths;
-        settings.orderDeliveryDate = new Date(orderDeliveryDate);
-        settings.coverEndDate = new Date(coverEndDate);
-        const modelPacking = packingInfos.find((p) => p.model === request.model);
-
-                // 해당 모델의 품절기간 데이터 찾기
-        const modelOOS = outOfStockInfos.find((o) => o.model === request.model);
-        const modelSeason = seasonInfos.find((s) => s.model === request.model);
-        settings.salesMonths = modelSeason?.salesMonths || 12;
-
-        const modelResults = calculateOrders(
-          request.model,
-          request.prefix,
-          request.colors,
-          request.sizes,
-          salesData,
-          stockData,
-          inboundData,
-          settings,
-          modelPacking?.units,
-          modelOOS?.data,
-          modelSeason?.type || "allseason",
-          modelSeason?.seasonStart || 3,
-          modelSeason?.seasonEnd || 10,
-          modelSeason?.monthlySales || [],
-          inboundScheduleAll
-        );
-        allResults.push(...modelResults);
-      }
-
-      setResults(allResults);
-      setSummary({
-        sales: salesData.length,
-        stock: stockData.length,
-        inbound: inboundData.length,
-        orders: allResults.filter((r) => !r.skip && r.orderQty > 0).length,
-      });
-    } catch (err: any) {
-      setError(err.message || "계산 중 오류가 발생했습니다.");
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-    return (
-    <main className="min-h-screen bg-gray-100 flex items-center justify-center py-10">
-
-      {/* 사이드바 */}
-      <Sidebar
-        currentUser={currentUser}
-        onUserChange={setCurrentUser}
-        onLoad={handleLoadSaved}
-        refreshTrigger={saveTrigger}
-/>
-
-      {/* TIP 버튼 */}
-      <button
-        onClick={() => setShowTip(true)}
-        className="fixed top-4 right-4 z-40 px-4 py-2 bg-yellow-500
-                   hover:bg-yellow-600 text-white font-bold rounded-lg
-                   shadow-lg transition"
+  return (
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="relative w-full max-w-md rounded-xl border border-red-400/60 bg-zinc-950 p-6 shadow-[0_0_30px_rgba(239,68,68,0.45),inset_0_0_25px_rgba(239,68,68,0.08)]"
+        onClick={(e) => e.stopPropagation()}
       >
-        💡 TIP
-      </button>
-
-      {/* TIP 팝업 */}
-      {showTip && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 z-50 overflow-y-auto">
-          <div className="min-h-screen py-8 px-4">
-            <div className="max-w-3xl mx-auto bg-white rounded-2xl shadow-2xl p-8">
-              <div className="flex items-center justify-between mb-6">
-                <h1 className="text-2xl font-bold">💡 사용 가이드</h1>
-                <button
-                  onClick={() => setShowTip(false)}
-                  className="px-4 py-2 bg-gray-200 hover:bg-gray-300 rounded-lg font-semibold transition"
-                >
-                  ✕ 닫기
-                </button>
-              </div>
-              <div className="space-y-8 text-sm leading-relaxed">
-                <section>
-                  <h2 className="text-lg font-bold mb-2">📊 판매데이터 (여러 모델 업로드 가능)</h2>
-                  <p className="text-gray-700 mb-2">판매데이터 파일은 <b>지정한 기간 동안 판매된 수량(1기 기준)</b>을 집계하기 위한 파일입니다.</p>
-                  <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                    <li>여러 모델을 한 번에 업로드할 수 있습니다.</li>
-                    <li>발주수량 계산의 기준이 되는 가장 중요한 데이터입니다.</li>
-                    <li>발주모델 색상이 예를들어 ZZBLK인 경우, 1기 기준 ZZBLK + BLK + JPBLK 판매수량을 합산하여 집계합니다.</li>
-                  </ul>
-                </section>
-                <hr />
-                <section>
-                  <h2 className="text-lg font-bold mb-2">📦 BMS 재고</h2>
-                  <p className="text-gray-700 mb-2">현재 <b>BMS에 남아있는 재고 수량</b>을 불러오기 위한 파일입니다.</p>
-                  <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                    <li>현재 보유 재고를 확인하여 발주수량 계산에 활용됩니다.</li>
-                  </ul>
-                </section>
-                <hr />
-                <section>
-                  <h2 className="text-lg font-bold mb-2">📦 미래 입고 예정 (여러 파일 업로드 가능)</h2>
-                  <p className="text-gray-700 mb-2">현재 발주 물량이 입고되기 전에 들어오는 <b>입고 예정 수량</b>을 반영하기 위한 파일입니다.</p>
-                  <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                    <li>입고 예정 수량은 <b>현재 재고에 합산</b>되어 발주수량 계산에 반영됩니다.</li>
-                    <li>예: 현재재고 3,000개 + 입고예정 2,000개 = 확보 가능 재고 5,000개</li>
-                    <li>현재 발주 입고 전에 들어오는 물량만 업로드하세요.</li>
-                    <li>입고 예정이 없는 경우 <b>"입고 예정 없음"</b>을 체크하면 됩니다.</li>
-                  </ul>
-                </section>
-                <hr />
-                <section>
-                  <h2 className="text-lg font-bold mb-2">📋 발주 요청 양식</h2>
-                  <p className="text-gray-700 mb-2">발주 요청 양식을 업로드하는 파일입니다.</p>
-                  <ol className="list-decimal pl-5 text-gray-600 space-y-1">
-                    <li>발주 요청 양식을 다운로드합니다.</li>
-                    <li>동일한 양식에 <b>모델명과 사이즈</b>를 작성합니다.</li>
-                    <li>작성한 파일을 업로드하면 됩니다.</li>
-                  </ol>
-                </section>
-                <hr />
-                <section className="bg-yellow-50 rounded-xl p-5 border border-yellow-200">
-                  <h2 className="text-xl font-bold mb-4 text-yellow-800">💡 TIP</h2>
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">① 품절 기간을 입력하면 더욱 정확한 계산이 가능합니다.</h3>
-                      <p className="text-gray-600 mb-1">예시)</p>
-                      <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                        <li>품절 기간을 제외한 <b>실제 판매 가능 기간</b>을 계산</li>
-                        <li>일평균 판매량 산출</li>
-                        <li>이를 기준으로 <b>12개월 예상 판매량</b>을 계산하여 보다 정확한 발주수량을 추천합니다.</li>
-                      </ul>
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">② 계산 설정을 활용해 보세요.</h3>
-                      <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                        <li>발주를 몇 개월치 기준으로 계산할지 설정할 수 있습니다.</li>
-                        <li>성장계수도 함께 설정하여 발주량에 반영할 수 있습니다.</li>
-                      </ul>
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">③ 파일은 순서대로 업로드하는 것을 권장합니다.</h3>
-                      <p className="text-gray-600"><b>판매데이터 → BMS 재고 → 최근 입고내역 → 발주 요청 양식</b> 순으로 업로드하면 오류 없이 가장 안정적으로 계산됩니다.</p>
-                    </div>
-                                        <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">
-                        ④ 보고서를 저장하여 공유할 수 있습니다.
-                      </h3>
-                      <ul className="list-disc pl-5 text-gray-600 space-y-1">
-                        <li>좌측 상단에서 <b>본인의 이름을 선택</b>한 후 <b>[결과 저장]</b> 버튼을 누르면 보고서가 저장됩니다.</li>
-                        <li>저장된 보고서는 보기 편한 형태로 공유하거나 보고할 때 활용할 수 있습니다.</li>
-                      </ul>
-                    </div>
-                                        {/* ⑤ 패킹 단위 반올림 */}
-                    <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">
-                        ⑤ 패킹 단위 반올림 기준은 1/2.5 입니다.
-                      </h3>
-                      <p className="text-gray-600 mb-2">
-                        발주수량은 패킹 단위(예시 30개)에 맞춰{" "}
-                        <b>30, 60, 90, 120 …</b> 처럼 딱 떨어지는 수량으로 자동 조정됩니다.
-                        이때, <b>올림할지 버림할지를 판단하는 기준이 1/2.5</b> 입니다.
-                      </p>
-
-                      <div className="bg-yellow-50 border-l-4 border-yellow-400 p-3 rounded mb-3">
-                        <p className="text-sm font-semibold mb-1">계산 방법</p>
-                        <p className="text-sm text-gray-700">
-                          패킹 단위 30 ÷ 2.5 = <b>12개</b>
-                        </p>
-                        <p className="text-sm text-gray-700">
-                          👉 30개 단위로 딱 떨어지지 않는 <b>남은 수량이 12개 이상이면 올림</b>,{" "}
-                          <b>12개 미만이면 버림</b>
-                        </p>
-                      </div>
-
-                      <p className="text-sm font-semibold text-gray-700 mb-2">
-                        예시) 패킹 단위 30개 기준
-                      </p>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-sm border-collapse">
-                          <thead>
-                            <tr className="bg-gray-100">
-                              <th className="border px-2 py-1.5 text-left">계산된 발주수량</th>
-                              <th className="border px-2 py-1.5 text-left">가까운 단위</th>
-                              <th className="border px-2 py-1.5 text-left">남은 수량</th>
-                              <th className="border px-2 py-1.5 text-left">12개 이상?</th>
-                              <th className="border px-2 py-1.5 text-left">최종 발주수량</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            <tr>
-                              <td className="border px-2 py-1.5">390개</td>
-                              <td className="border px-2 py-1.5">390</td>
-                              <td className="border px-2 py-1.5">0개</td>
-                              <td className="border px-2 py-1.5">-</td>
-                              <td className="border px-2 py-1.5"><b>390개</b> <span className="text-gray-400">(딱 맞음)</span></td>
-                            </tr>
-                            <tr>
-                              <td className="border px-2 py-1.5">395개</td>
-                              <td className="border px-2 py-1.5">390</td>
-                              <td className="border px-2 py-1.5">5개</td>
-                              <td className="border px-2 py-1.5">❌ 미만</td>
-                              <td className="border px-2 py-1.5"><b>390개</b> <span className="text-gray-400">(버림)</span></td>
-                            </tr>
-                            <tr>
-                              <td className="border px-2 py-1.5">401개</td>
-                              <td className="border px-2 py-1.5">390</td>
-                              <td className="border px-2 py-1.5">11개</td>
-                              <td className="border px-2 py-1.5">❌ 미만</td>
-                              <td className="border px-2 py-1.5"><b>390개</b> <span className="text-gray-400">(버림)</span></td>
-                            </tr>
-                            <tr className="bg-blue-50 font-semibold">
-                              <td className="border px-2 py-1.5">402개</td>
-                              <td className="border px-2 py-1.5">390</td>
-                              <td className="border px-2 py-1.5">12개</td>
-                              <td className="border px-2 py-1.5">✅ 이상</td>
-                              <td className="border px-2 py-1.5"><b>420개</b> <span className="text-gray-500">(올림)</span></td>
-                            </tr>
-                            <tr className="bg-blue-50 font-semibold">
-                              <td className="border px-2 py-1.5">410개</td>
-                              <td className="border px-2 py-1.5">390</td>
-                              <td className="border px-2 py-1.5">20개</td>
-                              <td className="border px-2 py-1.5">✅ 이상</td>
-                              <td className="border px-2 py-1.5"><b>420개</b> <span className="text-gray-500">(올림)</span></td>
-                            </tr>
-                            <tr>
-                              <td className="border px-2 py-1.5">420개</td>
-                              <td className="border px-2 py-1.5">420</td>
-                              <td className="border px-2 py-1.5">0개</td>
-                              <td className="border px-2 py-1.5">-</td>
-                              <td className="border px-2 py-1.5"><b>420개</b> <span className="text-gray-400">(딱 맞음)</span></td>
-                            </tr>
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-
-                                        {/* ⑥ 계산 방식 안내 */}
-                    <div>
-                      <h3 className="font-bold text-yellow-800 mb-1">
-                        ⑥ 발주수량 계산 방식
-                      </h3>
-                      <p className="text-gray-600 mb-3">
-                        상품 유형에 따라 두 가지 방식으로 계산됩니다.
-                      </p>
-
-                      {/* 사계절 상품 */}
-                      <div className="bg-white border border-yellow-200 rounded-lg p-4 mb-3">
-                        <h4 className="font-bold text-gray-800 mb-2">📦 사계절 상품</h4>
-                        <p className="text-sm text-gray-600 mb-2">
-                          연중 고르게 판매되는 상품에 적합합니다. (예: 기본 청바지, 기본 티셔츠)
-                        </p>
-                        <div className="bg-gray-50 rounded p-3 text-sm space-y-1">
-                          <p>① 일평균 판매 = 판매수량 ÷ (판매데이터 기간 - 품절기간)</p>
-                          <p>② 발주 필요수량 = 일평균 × 발주개월수 × 30일</p>
-                          <p>③ 성장계수 적용 = 필요수량 × 성장계수</p>
-                          <p>④ 확보 가능 재고 = 현재 BMS 재고 + 미래 입고 예정</p>
-                          <p className="font-bold text-blue-700">⑤ 최종 발주수량 = ③ - ④ (패킹단위 반올림)</p>
-                        </div>
-                        <div className="mt-2 text-sm text-gray-500">
-                          <p><b>예시)</b> 판매 1,000개 / 12개월 / 품절 2개월 / 발주 8개월 / 성장계수 1.2</p>
-                          <p>일평균 = 1,000 ÷ (360-60) = 3.33개 → 8개월 예상 = 3.33 × 240 = 800개</p>
-                          <p>성장 적용 = 800 × 1.2 = 960개 → 960 - 재고 = 최종 발주수량</p>
-                        </div>
-                      </div>
-
-                      {/* 시즌 상품 */}
-                      <div className="bg-white border border-yellow-200 rounded-lg p-4 mb-3">
-                        <h4 className="font-bold text-gray-800 mb-2">🌞 시즌 상품</h4>
-                        <p className="text-sm text-gray-600 mb-2">
-                          특정 시즌에 판매가 집중되는 상품에 적합합니다. (예: 여름 반바지, 겨울 패딩)<br />
-                          <b>월별 판매량을 입력하면</b> 시즌/비시즌 판매를 자동으로 분리하여 더 정확하게 계산합니다.
-                        </p>
-                        <div className="bg-gray-50 rounded p-3 text-sm space-y-1">
-                          <p className="font-semibold text-blue-700">[시즌 기간 계산]</p>
-                          <p>① 시즌 판매량 = 월별 판매량 중 시즌 해당 월 합산</p>
-                          <p>② 시즌 일평균 = 시즌 판매량 ÷ (시즌 기간 - 시즌 내 품절기간)</p>
-                          <p>③ 시즌 필요수량 = 시즌 일평균 × 시즌 기간</p>
-                          <p className="font-semibold text-green-700 mt-2">[비시즌 기간 계산]</p>
-                          <p>④ 비시즌 판매량 = 월별 판매량 중 비시즌 해당 월 합산</p>
-                          <p>⑤ 비시즌 일평균 = 비시즌 판매량 ÷ (비시즌 기간 - 비시즌 내 품절기간)</p>
-                          <p>⑥ 비시즌 필요수량 = 비시즌 일평균 × 비시즌 기간</p>
-                          <p className="font-semibold text-purple-700 mt-2">[최종 발주]</p>
-                          <p>⑦ 총 필요수량 = 시즌 필요 + 비시즌 필요</p>
-                          <p>⑧ 성장계수 적용 = 총 필요수량 × 성장계수</p>
-                          <p>⑨ 확보 가능 재고 = 현재 BMS 재고 + 미래 입고 예정</p>
-                          <p className="font-bold text-blue-700">⑩ 최종 발주수량 = ⑧ - ⑨ (패킹단위 반올림)</p>
-                        </div>
-                        <div className="mt-2 text-sm text-gray-500">
-                          <p><b>예시)</b> 시즌 3~9월(7개월) / 시즌 내 품절 2개월 / 성장계수 1.2</p>
-                          <p>월별: 3월 5,000 / 4월 5,000 / ... / 9월 5,000 → 시즌 합계: 35,000개</p>
-                          <p>월별: 10월 500 / 11월 500 / ... / 2월 500 → 비시즌 합계: 2,500개</p>
-                          <p>시즌 일평균 = 35,000 ÷ (210-60) = 233개 → 시즌 필요 = 233 × 210 = <b>49,000개</b></p>
-                          <p>비시즌 일평균 = 2,500 ÷ 150 = 16.7개 → 비시즌 필요 = 16.7 × 150 = <b>2,500개</b></p>
-                          <p>총 필요 = 49,000 + 2,500 = 51,500 × 1.2 = 61,800 - 재고 = 최종 발주수량</p>
-                        </div>
-                      </div>
-
-                      {/* 왜 시즌 구분이 필요한가 */}
-                      <div className="bg-white border border-yellow-200 rounded-lg p-4">
-                        <h4 className="font-bold text-gray-800 mb-2">❓ 왜 시즌 구분이 필요한가?</h4>
-                        <p className="text-sm text-gray-600 mb-2">
-                          시즌 상품을 사계절 방식으로 계산하면, 비시즌의 낮은 판매량이 일평균을 끌어내려
-                          <b> 시즌에 필요한 발주수량이 과소 산정</b>됩니다.
-                        </p>
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-sm border-collapse">
-                            <thead>
-                              <tr className="bg-gray-100">
-                                <th className="border px-2 py-1.5 text-left">계산 방식</th>
-                                <th className="border px-2 py-1.5 text-left">일평균</th>
-                                <th className="border px-2 py-1.5 text-left">시즌 발주</th>
-                                <th className="border px-2 py-1.5 text-left">문제점</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <tr>
-                                <td className="border px-2 py-1.5">사계절 방식</td>
-                                <td className="border px-2 py-1.5">37,500 ÷ 360 = <b>104개</b></td>
-                                <td className="border px-2 py-1.5">104 × 210 = 21,875개</td>
-                                <td className="border px-2 py-1.5 text-red-600">❌ 시즌 수요 과소 추정</td>
-                              </tr>
-                              <tr className="bg-blue-50">
-                                <td className="border px-2 py-1.5">시즌 분리 방식</td>
-                                <td className="border px-2 py-1.5">35,000 ÷ 210 = <b>166개</b></td>
-                                <td className="border px-2 py-1.5">166 × 210 = 35,000개</td>
-                                <td className="border px-2 py-1.5 text-green-600">✅ 정확한 시즌 수요 반영</td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    </div>         
-                  </div>
-                </section>
-              </div>
-              <div className="mt-8 text-center">
-                <button
-                  onClick={() => setShowTip(false)}
-                  className="px-8 py-3 bg-gray-200 hover:bg-gray-300 rounded-xl font-semibold transition"
-                >
-                  ✕ 닫기
-                </button>
-              </div>
-            </div>
-          </div>
+        <Corners color="border-amber-300" />
+        <div className="mb-4 flex items-center justify-between font-mono text-[11px] tracking-[0.3em]">
+          <span className="text-amber-400">▌SYSTEM ALERT</span>
+          <span className="text-red-400">● WARNING</span>
         </div>
-      )}
-
-
-      <div className="w-full max-w-3xl bg-white rounded-2xl shadow-xl p-10">
-                <h1 className="text-3xl font-bold text-center mb-10">
-          📦 발주 자동화 시스템
-        </h1>
-
-        {/* 저장된 결과 보기 모드: 헤더 + 뒤로가기 */}
-        {viewingMode && (
-          <div className="mb-6 flex items-center justify-between">
-            <div>
-              <h2 className="text-xl font-bold text-indigo-700">📂 {viewingName}</h2>
-              <p className="text-sm text-gray-400">저장된 발주 결과</p>
-            </div>
-            <button
-              onClick={handleBack}
-              className="px-4 py-2 bg-gray-200 hover:bg-gray-300
-                         rounded-lg font-semibold transition"
-            >
-              ← 뒤로가기
-            </button>
+        <div className="mb-4 flex items-center gap-3">
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border-2 border-red-400 text-2xl text-red-300 shadow-[0_0_16px_rgba(239,68,68,0.8)]">
+            !
           </div>
-        )}
-
-        {/* 메인 화면 — 보기 모드에서는 숨김 */}
-        {!viewingMode && (
-          <>
-
-        {/* ─── 파일 업로드 영역 ─── */}
-        <div className="space-y-6">
-
-          {/* 판매데이터 */}
-          <div>
-            <p className="text-xs text-gray-400 mb-1">
-              📌 BMS &gt; 발주관리 &gt; 발주계산 &gt; 모델명 검색 &gt; 몰 주문일 기간 설정 &gt; 판매수량 클릭 &gt; 그리드 데이터 엑셀파일 다운
-            </p>
-                        <MultiFileDrop
-              title="📊 판매데이터 (여러 모델 가능)"
-              files={salesFiles}
-              onFilesChange={setSalesFiles}
-            />
-          </div>
-
-          {/* BMS 재고 */}
-          <div>
-            <p className="text-xs text-gray-400 mb-1">
-              📌 BMS &gt; 상품관리 &gt; 상품조회 &gt; 재고 표시 &gt; 그리드 데이터 엑셀파일 다운
-            </p>
-            <FileDrop
-              title="📦 BMS 재고"
-              file={stockFile}
-              onFileChange={setStockFile}
-            />
-          </div>
-
-          {/* 미래 입고 예정 */}
-          <div>
-            <p className="text-xs text-gray-400 mb-1">
-              📌 BMS &gt; 발주관리 &gt; 발주현황 &gt; 모델명 검색 &gt; 모델명 클릭 &gt; 입고예정 P/O 클릭 &gt; 그리드 데이터 엑셀파일 다운
-            </p>
-            <div className="flex items-center gap-2 mb-1">
-              <input
-                type="checkbox"
-                id="noInbound"
-                checked={inFiles.length === 0 && noInbound}
-                onChange={(e) => {
-                  setNoInbound(e.target.checked);
-                  if (e.target.checked) {
-                    setInFiles([]);
-                    setInDates([]);
-                  }
-                }}
-                className="w-4 h-4 accent-blue-500"
-              />
-              <label htmlFor="noInbound" className="text-sm text-gray-600">
-                입고 예정 없음
-              </label>
-            </div>
-            {!noInbound && (
-              <MultiFileDrop
-                title="📦 미래 입고 예정 (현재 발주 입고 전에 들어오는 물량)"
-                files={inFiles}
-                onFilesChange={setInFiles}
-                showDates={true}
-                dates={inDates}
-                onDatesChange={setInDates}
-              />
-            )}
-            {!noInbound && inFiles.length > 0 && (
-              <p className="text-xs text-gray-400 mt-1">
-                💡 현재 발주 물량이 입고되기 전에 들어오는 수량만 업로드하세요. 입고예정 수량은 현재 재고에 합산되어 계산됩니다.
-              </p>
-            )}
-          </div>
-
-                    {/* 발주 요청 양식 */}
-          <div>
-            <div className="flex items-center gap-2 mb-1">
-              <p className="text-xs text-gray-400">
-                📌 양식 파일이 없으면 다운로드:
-              </p>
-              <a
-                href="/Order Form.xlsx"
-                download
-                className="text-xs text-blue-500 hover:text-blue-700 underline"
-              >
-                📎 발주요청 양식 다운로드
-              </a>
-            </div>
-            <FileDrop
-              title="📋 발주 요청 양식"
-              file={orderFile}
-              onFileChange={handleOrderFileChange}
-            />
-          </div>
-
+          <h3
+            className="text-lg font-extrabold tracking-wide"
+            style={{ color: '#fca5a5', textShadow: `0 0 10px ${RED}` }}
+          >
+            {info.title}
+          </h3>
         </div>
-
-        {/* 시즌 설정 UI */}
-        {seasonInfos.length > 0 && (
-          <div className="mt-4 space-y-4">
-            {seasonInfos.map((info, mi) => (
-              <div
-                key={mi}
-                className="rounded-xl border border-blue-200 bg-blue-50 p-4"
-              >
-                <h4 className="font-bold text-blue-800 mb-3">
-                  📦 {info.model} 상품 유형
-                </h4>
-                <div className="flex items-center gap-3 mb-3">
-                  <label className="text-sm text-blue-700 font-semibold">📅 판매데이터 기간:</label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="24"
-                    value={info.salesMonths}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (val > 0 && val <= 24) {
-                        setSeasonInfos((prev) => {
-                          const updated = [...prev];
-                          updated[mi] = { ...updated[mi], salesMonths: val };
-                          return updated;
-                        });
-                      }
-                    }}
-                    className="w-16 px-2 py-1 border border-blue-300 rounded-lg
-                               text-center text-sm focus:outline-none
-                               focus:ring-2 focus:ring-blue-400"
-                  />
-                  <span className="text-xs text-blue-500">개월 (기본 12개월)</span>
-                </div>
-                <div className="flex items-center gap-6">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name={`season-${mi}`}
-                      checked={info.type === "allseason"}
-                      onChange={() => {
-                        setSeasonInfos((prev) => {
-                          const updated = [...prev];
-                          updated[mi] = { ...updated[mi], type: "allseason" };
-                          return updated;
-                        });
-                      }}
-                      className="w-4 h-4 accent-blue-500"
-                    />
-                    <span className="text-sm font-semibold">사계절 상품</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name={`season-${mi}`}
-                      checked={info.type === "season"}
-                      onChange={() => {
-                        setSeasonInfos((prev) => {
-                          const updated = [...prev];
-                          updated[mi] = { ...updated[mi], type: "season" };
-                          return updated;
-                        });
-                      }}
-                      className="w-4 h-4 accent-blue-500"
-                    />
-                    <span className="text-sm font-semibold">시즌 상품</span>
-                  </label>
-                  {info.type === "season" && (
-                    <div className="flex items-center gap-2">
-                      <label className="text-sm text-blue-600">시즌:</label>
-                      <select
-                        value={info.seasonStart}
-                        onChange={(e) => {
-                          setSeasonInfos((prev) => {
-                            const updated = [...prev];
-                            updated[mi] = { ...updated[mi], seasonStart: Number(e.target.value) };
-                            return updated;
-                          });
-                        }}
-                        className="px-2 py-1 border border-blue-300 rounded-lg
-                                   text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-                      >
-                        {[1,2,3,4,5,6,7,8,9,10,11,12].map((m) => (
-                          <option key={m} value={m}>{m}월</option>
-                        ))}
-                      </select>
-                      <span className="text-sm text-blue-600">~</span>
-                      <select
-                        value={info.seasonEnd}
-                        onChange={(e) => {
-                          setSeasonInfos((prev) => {
-                            const updated = [...prev];
-                            updated[mi] = { ...updated[mi], seasonEnd: Number(e.target.value) };
-                            return updated;
-                          });
-                        }}
-                        className="px-2 py-1 border border-blue-300 rounded-lg
-                                   text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-                      >
-                        {[1,2,3,4,5,6,7,8,9,10,11,12].map((m) => (
-                          <option key={m} value={m}>{m}월</option>
-                        ))}
-                      </select>
-                      <span className="text-xs text-blue-500">
-                        ({(() => {
-                          const s = info.seasonStart;
-                          const e = info.seasonEnd;
-                          return s <= e ? e - s + 1 : 12 - s + 1 + e;
-                        })()}개월)
-                      </span>
-                    </div>
-                  )}
-                </div>
-                {info.type === "season" && (
-                  <p className="text-xs text-blue-400 mt-2">
-                    ⚠️ 품절기간은 시즌 내 품절만 입력하세요. 비시즌 품절은 입력하지 않아도 됩니다.
-                  </p>
-                )}
-
-                {/* 월별 판매량 입력 */}
-                {info.type === "season" && (
-                  <div className="mt-4">
-                    <div className="flex items-center justify-between mb-2">
-                      <h5 className="text-sm font-semibold text-blue-700">
-                        📊 월별 판매량 (모델 전체 기준)
-                      </h5>
-                    </div>
-                    <div className="grid grid-cols-6 gap-2">
-                      {["1월","2월","3월","4월","5월","6월","7월","8월","9월","10월","11월","12월"].map((label, i) => {
-                        return (
-                          <div key={i} className="flex flex-col items-center">
-                            <label className="text-xs mb-1 font-semibold text-gray-600">
-                              {label}
-                            </label>
-                            <input
-                              type="number"
-                              min="0"
-                              value={info.monthlySales[i] || ""}
-                              placeholder="0"
-                              onChange={(e) => {
-                                const val = Number(e.target.value) || 0;
-                                setSeasonInfos((prev) => {
-                                  const updated = [...prev];
-                                  const newMonthly = [...updated[mi].monthlySales];
-                                  newMonthly[i] = val;
-                                  updated[mi] = { ...updated[mi], monthlySales: newMonthly };
-                                  return updated;
-                                });
-                              }}
-                              className="w-full px-1 py-1 border border-gray-300 rounded text-center text-sm
-                                focus:outline-none focus:ring-2 focus:ring-blue-400"
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                    <div className="flex gap-2 mt-2">
-                    </div>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-                {/* 패킹단위 설정 UI */}
-        {packingInfos.length > 0 && (
-          <div className="mt-4 space-y-4">
-            {packingInfos.map((info, mi) => (
-              <div
-                key={mi}
-                className="rounded-xl border border-purple-200 bg-purple-50 p-4"
-              >
-                <div className="flex items-center gap-4 mb-3">
-                  <h4 className="font-bold text-purple-800">
-                    📦 {info.model} 패킹단위
-                  </h4>
-                  <div className="flex items-center gap-2">
-                    <label className="text-sm text-purple-600">일괄 적용:</label>
-                    <input
-                      type="number"
-                      min="1"
-                      defaultValue={30}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (val > 0) updateAllUnits(mi, val);
-                      }}
-                      className="w-14 px-2 py-1 border border-purple-300 rounded-lg
-                                 text-center text-sm focus:outline-none
-                                 focus:ring-2 focus:ring-purple-400"
-                    />
-                  </div>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="text-sm border-collapse">
-                    <thead>
-                      <tr>
-                        {info.sizes.map((size) => (
-                          <th
-                            key={size}
-                            className="border border-purple-200 px-2 py-1
-                                       bg-purple-100 text-purple-700 text-center
-                                       whitespace-nowrap"
-                          >
-                            {size}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        {info.sizes.map((size) => (
-                          <td
-                            key={size}
-                            className="border border-purple-200 px-1 py-1"
-                          >
-                            <input
-                              type="number"
-                              min="1"
-                              value={info.units[size] || 30}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                if (val > 0) updateSizeUnit(mi, size, val);
-                              }}
-                              className="w-14 px-1 py-1 border border-gray-300
-                                         rounded text-center text-sm
-                                         focus:outline-none focus:ring-2
-                                         focus:ring-purple-400"
-                            />
-                          </td>
-                        ))}
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-{/* 품절기간 설정 UI */}
-        {outOfStockInfos.length > 0 && (
-          <div className="mt-4 space-y-4">
-            {outOfStockInfos.map((info, mi) => (
-              <div
-                key={mi}
-                className="rounded-xl border border-red-200 bg-red-50 p-4"
-              >
-                <div className="flex items-center gap-4 mb-3">
-                                    <h4 className="font-bold text-red-800">
-                    📅 {info.model} 품절기간 (일)
-                  </h4>
-                  <div
-                    onDragOver={(e) => { e.preventDefault(); e.currentTarget.classList.add("ring-2", "ring-red-400"); }}
-                    onDragLeave={(e) => { e.currentTarget.classList.remove("ring-2", "ring-red-400"); }}
-                    onDrop={async (e) => {
-                      e.preventDefault();
-                      e.currentTarget.classList.remove("ring-2", "ring-red-400");
-                      const file = e.dataTransfer.files[0];
-                      if (!file) return;
-                      try {
-                        const data = await file.arrayBuffer();
-                        const wb = XLSX.read(data);
-                        const modelSeason = seasonInfos[mi];
-                        const sStart = modelSeason?.type === "season" ? modelSeason.seasonStart : null;
-                        const sEnd = modelSeason?.type === "season" ? modelSeason.seasonEnd : null;
-                        const oosResult = calculateOutOfStock(wb, sStart, sEnd, modelSeason?.salesMonths || 12);
-                        const modelOOS = oosResult[info.model];
-                        if (modelOOS) {
-                          setOutOfStockInfos((prev) => {
-                            const updated = [...prev];
-                            const current = { ...updated[mi] };
-                            current.data = { ...current.data };
-                            for (const color of current.colors) {
-                              current.data[color] = { ...current.data[color] };
-                              for (const size of current.sizes) {
-                                if (modelOOS[color]?.[size] !== undefined) {
-                                  current.data[color][size] = modelOOS[color][size];
-                                }
-                              }
-                            }
-                            updated[mi] = current;
-                            return updated;
-                          });
-                          alert(`${info.model} 품절기간 자동 입력 완료!`);
-                        } else {
-                          alert(`${info.model} 데이터를 찾을 수 없습니다.`);
-                        }
-                      } catch (err) {
-                        console.error(err);
-                        alert("파일 파싱 오류");
-                      }
-                    }}
-                    onClick={() => {
-                      const input = document.createElement("input");
-                      input.type = "file";
-                      input.accept = ".xlsx,.xls";
-                      input.onchange = async (e: any) => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        try {
-                          const fileData = await file.arrayBuffer();
-                          const wb = XLSX.read(fileData);
-                          const modelSeason = seasonInfos[mi];
-                          const sStart = modelSeason?.type === "season" ? modelSeason.seasonStart : null;
-                          const sEnd = modelSeason?.type === "season" ? modelSeason.seasonEnd : null;
-                          const oosResult = calculateOutOfStock(wb, sStart, sEnd, modelSeason?.salesMonths || 12);
-                                                    const oosResult2 = calculateOutOfStock(wb, sStart, sEnd, modelSeason?.salesMonths || 12);
-                          const modelOOS = oosResult2[info.model];
-                          if (modelOOS) {
-                            setOutOfStockInfos((prev) => {
-                              const updated = [...prev];
-                              const current = { ...updated[mi] };
-                              current.data = { ...current.data };
-                              for (const color of current.colors) {
-                                current.data[color] = { ...current.data[color] };
-                                for (const size of current.sizes) {
-                                  if (modelOOS[color]?.[size] !== undefined) {
-                                    current.data[color][size] = modelOOS[color][size];
-                                  }
-                                }
-                              }
-                              updated[mi] = current;
-                              return updated;
-                            });
-                            alert(`${info.model} 품절기간 자동 입력 완료!`);
-                          } else {
-                            alert(`${info.model} 데이터를 찾을 수 없습니다.`);
-                          }
-                        } catch (err) {
-                          console.error(err);
-                          alert("파일 파싱 오류");
-                        }
-                      };
-                      input.click();
-                    }}
-                    className="px-4 py-2 border-2 border-dashed border-red-300 rounded-lg
-                               bg-red-50 hover:bg-red-100 cursor-pointer transition
-                               text-center"
-                  >
-                    <p className="text-xs font-semibold text-red-600">
-                      📂 재고이력 파일을 드래그하거나 클릭하여 업로드
-                    </p>
-                    <p className="text-xs text-red-400 mt-1">
-                      업로드 시 품절기간이 자동으로 계산됩니다 (.xlsx)
-                    </p>
-                  </div>
-                  <span className="text-xs text-red-400">
-                    ⚠️ 재고이력 파일 업로드 시 자동 계산됩니다
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <label className="text-sm text-red-600">전체 적용:</label>
-                    <input
-                      type="number"
-                      max={seasonInfos[mi]?.type === "season" ? (() => { const s = seasonInfos[mi]?.seasonStart || 3; const e = seasonInfos[mi]?.seasonEnd || 10; return (s <= e ? e - s + 1 : 12 - s + 1 + e) * 30; })() : (seasonInfos[mi]?.salesMonths || 12) * 30}
-                      defaultValue={0}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (val >= 0) updateAllOOS(mi, val);
-                      }}
-                      className="w-14 px-2 py-1 border border-red-300 rounded-lg
-                                 text-center text-sm focus:outline-none
-                                 focus:ring-2 focus:ring-red-400"
-                    />
-                  </div>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="text-sm border-collapse">
-                    <thead>
-                      <tr>
-                        <th className="border border-red-200 px-2 py-1 bg-red-100
-                                      text-red-700 text-left whitespace-nowrap
-                                       sticky left-0 z-10 bg-red-100">
-                          색상
-                        </th>
-                        <th className="border border-red-200 px-2 py-1 bg-red-100
-                                       text-red-700 text-center whitespace-nowrap">
-                          일괄
-                        </th>
-                        {info.sizes.map((size) => (
-                          <th
-                            key={size}
-                            className="border border-red-200 px-2 py-1
-                                       bg-red-100 text-red-700 text-center
-                                       whitespace-nowrap"
-                          >
-                            {size}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {info.colors.map((color) => (
-                        <tr key={color}>
-                            <td className="border border-red-200 px-2 py-1
-                                         font-semibold text-red-800 whitespace-nowrap
-                                         sticky left-0 z-10 bg-red-50">
-                            {color}
-                          </td>
-                          <td className="border border-red-200 px-1 py-1">
-                            <input
-                              type="number"
-                              min="0"
-                              max={seasonInfos[mi]?.type === "season" ? (() => { const s = seasonInfos[mi]?.seasonStart || 3; const e = seasonInfos[mi]?.seasonEnd || 10; return (s <= e ? e - s + 1 : 12 - s + 1 + e) * 30; })() : (seasonInfos[mi]?.salesMonths || 12) * 30}
-                              defaultValue={0}
-                              onChange={(e) => {
-                                const val = Math.min(Number(e.target.value), salesMonths);
-                                if (val >= 0) updateColorOOS(mi, color, val);
-                              }}
-                              className="w-12 px-1 py-1 border border-red-300
-                                         rounded text-center text-sm bg-red-50
-                                         focus:outline-none focus:ring-2
-                                         focus:ring-red-400"
-                            />
-                          </td>
-                          {info.sizes.map((size) => (
-                            <td
-                              key={size}
-                              className="border border-red-200 px-1 py-1"
-                            >
-                              <input
-                                type="number"
-                                min="0"
-                                max={seasonInfos[mi]?.type === "season" ? (() => { const s = seasonInfos[mi]?.seasonStart || 3; const e = seasonInfos[mi]?.seasonEnd || 10; return (s <= e ? e - s + 1 : 12 - s + 1 + e) * 30; })() : (seasonInfos[mi]?.salesMonths || 12) * 30}
-                                value={info.data[color]?.[size] ?? 0}
-                                onChange={(e) => {
-                                  const val = Math.min(Number(e.target.value), salesMonths);
-                                  if (val >= 0) updateSizeOOS(mi, color, size, val);
-                                }}
-                                className="w-12 px-1 py-1 border border-gray-300
-                                           rounded text-center text-sm
-                                           focus:outline-none focus:ring-2
-                                           focus:ring-red-400"
-                              />
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* ─── 계산 설정 ─── */}
-                {/* ─── 계산 설정 ─── */}
-        <div className="mt-6 p-4 bg-gray-50 rounded-xl border border-gray-200">
-          <h3 className="text-sm font-bold text-gray-600 mb-3">⚙️ 계산 설정</h3>
-          <div className="flex gap-6 flex-wrap">
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">발주 입고 예정일</label>
-              <input
-                type="date"
-                value={orderDeliveryDate}
-                onChange={(e) => setOrderDeliveryDate(e.target.value)}
-                className="px-3 py-1.5 border border-gray-300 rounded-lg
-                           text-sm text-gray-700 focus:outline-none
-                           focus:ring-2 focus:ring-blue-400"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">커버 종료일</label>
-              <input
-                type="date"
-                value={coverEndDate}
-                onChange={(e) => setCoverEndDate(e.target.value)}
-                className="px-3 py-1.5 border border-gray-300 rounded-lg
-                           text-sm text-gray-700 focus:outline-none
-                           focus:ring-2 focus:ring-blue-400"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">발주 개월수</label>
-              <input
-                type="number"
-                step="1"
-                min="1"
-                max="24"
-                value={orderMonths}
-                onChange={(e) => setOrderMonths(Number(e.target.value))}
-                className="w-20 px-3 py-1.5 border border-gray-300 rounded-lg
-                           text-center text-gray-700 focus:outline-none
-                           focus:ring-2 focus:ring-blue-400"
-              />
-              <span className="text-xs text-gray-400">개월</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">성장계수</label>
-              <input
-                type="number"
-                step="0.1"
-                min="0.1"
-                value={growthFactor}
-                onChange={(e) => setGrowthFactor(Number(e.target.value))}
-                className="w-20 px-3 py-1.5 border border-gray-300 rounded-lg
-                           text-center text-gray-700 focus:outline-none
-                           focus:ring-2 focus:ring-blue-400"
-              />
-            </div>
-          </div>
+        <div className="space-y-1 text-sm text-amber-100/85">
+          {info.lines.map((l, i) => (
+            <p key={i}>{l}</p>
+          ))}
         </div>
-
-        {/* ─── 계산 버튼 ─── */}
+        {info.items && info.items.length > 0 && (
+          <ul className="mt-3 space-y-1 rounded-md border border-red-500/20 bg-zinc-900/80 p-3 font-mono text-xs text-amber-200">
+            {info.items.map((n, i) => (
+              <li key={i} className="flex gap-2">
+                <span className="text-amber-400">▸</span>
+                <span className="break-all">{n}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {info.example && (
+          <div className="mt-3 rounded-md border border-amber-400/40 bg-amber-400/10 px-3 py-2 font-mono text-xs text-amber-300">
+            {info.example}
+          </div>
+        )}
         <button
-          disabled={!canCalculate || loading}
-          onClick={handleCalculate}
-          className={`mt-8 w-full py-4 rounded-xl text-lg font-bold transition
-            ${
-              canCalculate && !loading
-                ? "bg-blue-600 hover:bg-blue-700 text-white"
-                : "bg-gray-300 text-gray-500 cursor-not-allowed"
-            }`}
+          ref={btnRef}
+          onClick={onClose}
+          className="mt-5 w-full rounded-lg border-2 border-red-400 bg-gradient-to-r from-red-600 to-amber-500 py-2.5 font-extrabold tracking-[0.3em] text-white shadow-[0_0_18px_rgba(239,68,68,0.6)] transition hover:shadow-[0_0_28px_rgba(251,191,36,0.8)]"
         >
-          {loading ? "⏳ 계산 중..." : "🚀 발주 계산하기"}
+          확인
         </button>
-
-        {/* ─── 오류 표시 ─── */}
-        {error && (
-          <div className="mt-6 rounded-xl border border-red-300 bg-red-50 p-5">
-            <p className="text-red-700 font-semibold">❌ {error}</p>
-          </div>
-        )}
-
-          </>
-        )}
-
-        {/* ─── 결과 표시 ─── */}
-        {results && summary && (
-          <div className="mt-6 space-y-4">
-            {/* 요약 */}
-            <div className="rounded-xl border border-green-300 bg-green-50 p-5">
-              <h2 className="text-xl font-bold mb-3">✅ 계산 완료</h2>
-              <div className="grid grid-cols-2 gap-2 text-sm">
-                <p>📊 판매 데이터: {summary.sales.toLocaleString()}건</p>
-                <p>📦 재고 데이터: {summary.stock.toLocaleString()}건</p>
-                <p>📦 입고예정 데이터: {summary.inbound.toLocaleString()}건</p>
-                <p>📋 발주 항목: <b>{summary.orders.toLocaleString()}건</b></p>
-              </div>
-              <p className="mt-2 text-sm text-gray-500">
-                📅 입고파일 {inFiles.length}개 |
-                성장계수 ×{growthFactor} |
-                발주 {orderMonths}개월
-              </p>
-            </div>
-
-            {/* 발주 결과 테이블 */}
-            <div className="rounded-xl border border-blue-200 bg-blue-50 p-5 overflow-x-auto">
-              <h2 className="text-lg font-bold mb-3">📋 발주 수량 요약</h2>
-              <table className="w-full text-sm border-collapse">
-                <thead>
-                  <tr className="bg-blue-100">
-                    <th className="border border-blue-200 px-3 py-2 text-left">모델코드</th>
-                    <th className="border border-blue-200 px-3 py-2 text-left">사이즈</th>
-                    <th className="border border-blue-200 px-3 py-2 text-right">판매(1기)</th>
-                    <th className="border border-blue-200 px-3 py-2 text-right">입고예정</th>
-                    <th className="border border-blue-200 px-3 py-2 text-right">재고</th>
-                    <th className="border border-blue-200 px-3 py-2 text-right">1년예상</th>
-                    <th className="border border-blue-200 px-3 py-2 text-right font-bold">발주수량</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {results
-                    .filter((r) => !r.skip && r.orderQty > 0)
-                    .map((r, i) => (
-                      <tr key={i} className={i % 2 === 0 ? "bg-white" : "bg-blue-50"}>
-                        <td className="border border-blue-200 px-3 py-1">{r.fullCode}</td>
-                        <td className="border border-blue-200 px-3 py-1">{r.size}</td>
-                        <td className="border border-blue-200 px-3 py-1 text-right">{r.salesQty.toLocaleString()}</td>
-                        <td className="border border-blue-200 px-3 py-1 text-right">{r.inboundQty.toLocaleString()}</td>
-                        <td className="border border-blue-200 px-3 py-1 text-right">{r.stockQty.toLocaleString()}</td>
-                        <td className="border border-blue-200 px-3 py-1 text-right">{r.annualEstimate.toLocaleString()}</td>
-                        <td className="border border-blue-200 px-3 py-1 text-right font-bold text-blue-700">
-                          {r.orderQty.toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* 다운로드 버튼 */}
-                        <div className="flex gap-4">
-              <button
-                onClick={() => exportOrderExcel(results, "발주결과")}
-                className="flex-1 py-3 bg-green-600 hover:bg-green-700
-                           text-white font-bold rounded-xl transition"
-              >
-                📥 엑셀 다운로드
-              </button>
-              <button
-                onClick={() => setShowReport(true)}
-                className="flex-1 py-3 bg-purple-600 hover:bg-purple-700
-                           text-white font-bold rounded-xl transition"
-              >
-                📊 보고서 보기
-              </button>
-                            {!viewingMode && (
-                <button
-                  onClick={handleSaveResult}
-                  className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700
-                             text-white font-bold rounded-xl transition"
-                >
-                  💾 결과 저장
-                </button>
-              )}
-            </div>
-
-          </div>
-        )}
-
-        {/* 보고서 팝업 */}
-                {showReport && results && (
-          <Report
-            results={results}
-            growthFactor={growthFactor}
-            orderMonths={orderMonths}
-            salesMonths={salesMonths}
-            orderDeliveryDate={orderDeliveryDate}
-            coverEndDate={coverEndDate}
-            memo={memo}
-            onMemoChange={setMemo}
-            onClose={() => setShowReport(false)}
-          />
-        )}
-
-                
-
+        <p className="mt-2 text-center font-mono text-[10px] text-zinc-500">
+          ENTER / ESC / 바깥 영역 클릭으로 닫기
+        </p>
       </div>
-    </main>
+    </div>
   );
 }
 
-// ─── xlsx 파일 읽기 (워크북 반환) ───
-async function readWorkbook(file: File): Promise<XLSX.WorkBook> {
-  const data = await file.arrayBuffer();
-  return XLSX.read(data);
+function Hint({
+  children,
+  action,
+}: {
+  children: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="mb-1.5 mt-6 flex flex-wrap items-center gap-3">
+      <p className="font-mono text-[11px] leading-snug tracking-wide text-cyan-300/60">
+        <span className="mr-1 text-cyan-400">▸</span>
+        {children}
+      </p>
+      {action}
+    </div>
+  );
 }
 
-// ─── 발주 요청 파일 파싱 ───
-interface OrderRequest {
+/** 숫자 카운트업: DOM 텍스트만 직접 갱신 (React 리렌더 없음, 0.6초 후 종료) */
+function CountUp({ value }: { value: number }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const prev = useRef(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const from = prev.current;
+    const to = value;
+    prev.current = to;
+    const reduce =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce || from === to) {
+      el.textContent = to.toLocaleString();
+      return;
+    }
+    const t0 = performance.now();
+    const dur = 600;
+    let raf = 0;
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = Math.round(from + (to - from) * eased).toLocaleString();
+      if (p < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [value]);
+  return <span ref={ref}>{value.toLocaleString()}</span>;
+}
+
+function DropZone({
+  title,
+  icon,
+  text,
+  multiple,
+  done,
+  onFiles,
+  children,
+}: {
+  title: string;
+  icon: string;
+  text: string;
+  multiple?: boolean;
+  done?: boolean;
+  onFiles: (files: File[]) => void;
+  children?: React.ReactNode;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const [over, setOver] = useState(false);
+  const [flash, setFlash] = useState(false);
+  const wasDone = useRef(!!done);
+  useEffect(() => {
+    // 업로드 완료 순간에만 1회 효과 (약 0.9초 후 자동 해제)
+    if (done && !wasDone.current) {
+      setFlash(true);
+      const t = setTimeout(() => setFlash(false), 1000);
+      wasDone.current = true;
+      return () => clearTimeout(t);
+    }
+    wasDone.current = !!done;
+  }, [done]);
+  return (
+    <div>
+      <div
+        onClick={() => ref.current?.click()}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!over) setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setOver(false);
+          onFiles(Array.from(e.dataTransfer.files));
+        }}
+        className={`${panel} fx-drop${over ? ' fx-drag' : ''}${flash ? ' fx-flash' : ''} cursor-pointer border-dashed px-4 py-7 text-center transition-colors ${
+          over
+            ? 'border-cyan-500 bg-cyan-500/10'
+            : done
+            ? '!border-emerald-400/60 !shadow-[0_0_14px_rgba(52,211,153,0.25)]'
+            : 'hover:border-cyan-500/70'
+        }`}
+      >
+        <Corners />
+        <div className="flex items-center justify-center gap-2 text-base font-bold tracking-wide text-cyan-100">
+          <span>{icon}</span>
+          <span>{title}</span>
+          {done && (
+            <span className="rounded border border-cyan-400/60 bg-cyan-400/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+              ONLINE
+            </span>
+          )}
+        </div>
+        <div className="my-3 flex justify-center">
+          <div
+            className={`${flash ? 'fx-pop ' : ''}flex h-12 w-12 items-center justify-center rounded-full border-2 text-xl ${
+              done
+                ? 'border-emerald-400 text-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.6)]'
+                : 'border-cyan-500 text-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]'
+            }`}
+          >
+            {done ? '✓' : '⬆'}
+          </div>
+        </div>
+        <div className="text-sm text-cyan-100/70">{text}</div>
+        <input
+          ref={ref}
+          type="file"
+          accept=".xlsx,.xls"
+          multiple={multiple}
+          className="hidden"
+          onChange={(e) => {
+            onFiles(Array.from(e.target.files ?? []));
+            e.target.value = '';
+          }}
+        />
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function FileChip({
+  name,
+  onRemove,
+  extra,
+  id,
+  warn,
+}: {
+  name: string;
+  onRemove: () => void;
+  extra?: React.ReactNode;
+  id?: string;
+  warn?: boolean;
+}) {
+  return (
+    <div
+      id={id}
+      className={`mt-2 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 font-mono text-xs text-cyan-100 ${
+        warn
+          ? 'border-cyan-500/70 bg-cyan-500/10 shadow-[0_0_12px_rgba(34,211,238,0.5)]'
+          : 'border-cyan-500/20 bg-slate-950/80'
+      }`}
+    >
+      <span className="text-cyan-400">●</span>
+      <span className="min-w-0 flex-1 truncate">{name}</span>
+      {extra}
+      <button
+        onClick={onRemove}
+        className="rounded border border-red-500/40 px-2 py-0.5 text-[11px] font-semibold text-red-400 transition hover:bg-red-500/20"
+      >
+        삭제
+      </button>
+    </div>
+  );
+}
+
+/* ---------- 모델 설정 카드 ---------- */
+
+const ModelCard = memo(function ModelCard({
+  model,
+  s,
+  sizes,
+  onPatch,
+  onPack,
+  onAllPack,
+}: {
   model: string;
-  prefix: string;
-  colors: string[];
+  s: ModelSetting;
   sizes: string[];
+  onPatch: (m: string, patch: Partial<ModelSetting>) => void;
+  onPack: (m: string, size: string, v: number) => void;
+  onAllPack: (m: string, v: number) => void;
+}) {
+  return (
+    <div className={`${panel} p-4`}>
+      <Corners />
+      <div
+        className="mb-3 inline-block rounded border border-cyan-400/60 bg-cyan-500/10 px-3 py-1 font-mono text-sm font-bold tracking-widest"
+        style={{ color: '#a5f3fc', textShadow: `0 0 8px ${CYAN}` }}
+      >
+        {model}
+      </div>
+      <div className="grid gap-3 text-sm sm:grid-cols-2">
+        <label className="flex items-center gap-2">
+          <span className="w-24 text-cyan-300/70">시즌(월)</span>
+          <input
+            type="number"
+            min={1}
+            max={12}
+            value={s.seasonStart || ''}
+            onChange={(e) =>
+              onPatch(model, { seasonStart: Number(e.target.value) })
+            }
+            className={`${inputCls} w-16`}
+          />
+          ~
+          <input
+            type="number"
+            min={1}
+            max={12}
+            value={s.seasonEnd || ''}
+            onChange={(e) =>
+              onPatch(model, { seasonEnd: Number(e.target.value) })
+            }
+            className={`${inputCls} w-16`}
+          />
+        </label>
+        <label className="flex items-center gap-2">
+          <span className="w-24 text-cyan-300/70">발주 대상</span>
+          <input
+            type="month"
+            value={s.targetStart}
+            onChange={(e) => onPatch(model, { targetStart: e.target.value })}
+            className={inputCls}
+          />
+          ~
+          <input
+            type="month"
+            value={s.targetEnd}
+            onChange={(e) => onPatch(model, { targetEnd: e.target.value })}
+            className={inputCls}
+          />
+        </label>
+      </div>
+
+      <div className="mt-4">
+        <div className="mb-2 flex items-center gap-3">
+          <span className="text-sm text-cyan-300/70">패킹단위 (사이즈별)</span>
+          <label className="flex items-center gap-1 font-mono text-[11px] text-cyan-300/60">
+            일괄
+            <input
+              type="number"
+              placeholder="값"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (v > 0) onAllPack(model, v);
+              }}
+              className={`${inputCls} w-16 text-center`}
+            />
+          </label>
+        </div>
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-8">
+          {sizes.map((size) => (
+            <label
+              key={size}
+              className="flex flex-col items-center font-mono text-[10px] text-cyan-300/60"
+            >
+              {size}
+              <input
+                type="number"
+                value={s.pack[size] ?? ''}
+                onChange={(e) => onPack(model, size, Number(e.target.value))}
+                className={`${inputCls} mt-0.5 w-full text-center`}
+              />
+            </label>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+/* ---------- 결과 헬퍼 ---------- */
+
+const okOrder = (c: CellResult | null | undefined) =>
+  c && c.status === 'ok' ? c.order : 0;
+
+const modelTotalOf = (res: ModelResult) =>
+  res.rows.reduce(
+    (a, row) =>
+      a + Object.values(row.cells).reduce((s, c) => s + okOrder(c), 0),
+    0
+  );
+
+const ymLabel = (s: string) => {
+  const [y, m] = s.split('-');
+  return `${y.slice(2)}년도 ${Number(m)}월`;
+};
+
+const shortMD = (iso: string) => {
+  if (!iso) return '';
+  const [, m, d] = iso.split('-');
+  return `${Number(m)}/${Number(d)}`;
+};
+
+const sizesOfBlock = (form: OrderForm, bi: number) =>
+  form.blocks[bi].sizeCols.map((s) => s.size);
+
+/* ---------- 총 결과 카드 ---------- */
+
+const SummaryCard = memo(function SummaryCard({
+  res,
+  form,
+}: {
+  res: ModelResult;
+  form: OrderForm;
+}) {
+  const blockIdx = Array.from(new Set(res.rows.map((r) => r.block)));
+  const sizes: string[] = [];
+  blockIdx.forEach((bi) =>
+    sizesOfBlock(form, bi).forEach((s) => {
+      if (!sizes.includes(s)) sizes.push(s);
+    })
+  );
+  const colSpan = sizes.length + 2;
+
+  return (
+    <div className="mb-5 overflow-x-auto rounded-md border border-cyan-500/30 bg-slate-950/60">
+      {res.skipped ? (
+        <div className="p-3">
+          <div className="mb-2 font-mono text-sm font-bold text-cyan-100">
+            {res.model}
+          </div>
+          <p className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">
+            계산 제외: {res.skipped}
+          </p>
+        </div>
+      ) : (
+        <table className="w-full border-collapse font-mono text-xs">
+          <thead>
+            <tr>
+              <th
+                colSpan={colSpan}
+                className="border border-cyan-500/30 bg-slate-800 p-1.5 text-sm text-white"
+              >
+                {res.model}
+              </th>
+            </tr>
+            <tr>
+              <th
+                colSpan={colSpan}
+                className="border border-cyan-500/30 bg-gradient-to-r from-cyan-800 via-cyan-600 to-cyan-800 p-1.5 text-sm font-bold text-cyan-100"
+              >
+                {ymLabel(res.setting.targetStart)} ~{' '}
+                {ymLabel(res.setting.targetEnd)} 필요 재고 수량
+              </th>
+            </tr>
+            <tr className="bg-cyan-500/15 text-cyan-100">
+              <th className="sticky left-0 z-10 border border-cyan-500/30 bg-slate-900 p-1.5">
+                모델명
+              </th>
+              {sizes.map((s) => (
+                <th
+                  key={s}
+                  className="whitespace-nowrap border border-cyan-500/30 p-1.5"
+                >
+                  {s}
+                </th>
+              ))}
+              <th className="border border-cyan-500/30 bg-cyan-400/15 p-1.5 text-cyan-300">
+                발주수량
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {res.rows.map((row) => {
+              let total = 0;
+              return (
+                <tr key={row.rowIndex}>
+                  <td className="sticky left-0 z-10 whitespace-nowrap border border-cyan-500/20 bg-slate-900 p-1.5 font-semibold text-cyan-300">
+                    {row.code}
+                  </td>
+                  {sizes.map((sz) => {
+                    const c = row.cells[sz];
+                    if (c && c.status === 'check')
+                      return (
+                        <td
+                          key={sz}
+                          title={c.note}
+                          className="border border-cyan-500/20 bg-yellow-300 p-1.5 text-center text-[10px] font-bold text-slate-900"
+                        >
+                          확인필요
+                        </td>
+                      );
+                    const v = okOrder(c);
+                    total += v;
+                    if (!c || v === 0)
+                      return (
+                        <td
+                          key={sz}
+                          className="border border-cyan-500/20 bg-slate-800/80 p-1.5"
+                        />
+                      );
+                    return (
+                      <td
+                        key={sz}
+                        className="border border-cyan-500/20 bg-cyan-600/25 p-1.5 text-right font-semibold text-cyan-50"
+                      >
+                        {v.toLocaleString()}
+                      </td>
+                    );
+                  })}
+                  <td className="border border-cyan-500/20 bg-cyan-400/10 p-1.5 text-right font-bold text-cyan-200">
+                    {total.toLocaleString()}
+                  </td>
+                </tr>
+              );
+            })}
+            <tr>
+              <td colSpan={colSpan - 2} className="p-1.5" />
+              <td className="border border-cyan-500/30 p-1.5 text-right font-bold text-cyan-100">
+                총발주수량
+              </td>
+              <td className="border border-cyan-500/30 bg-yellow-300 p-1.5 text-right text-sm font-extrabold text-slate-900">
+                {modelTotalOf(res).toLocaleString()}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+});
+
+/* ---------- 모델별 상세 ---------- */
+
+type Field = keyof CellResult;
+
+interface Step {
+  title: string;
+  desc: string;
+  field: Field;
+  digits: number;
+  warnNeg?: boolean;
 }
 
-function parseOrderRequest(workbook: XLSX.WorkBook): OrderRequest[] {
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
-  const raw: any[][] = XLSX.utils.sheet_to_json(sheet, {
-    header: 1,
-    defval: "",
-  });
+function remainTooltip(res: ModelResult): string {
+  const segs = res.remainSegments ?? [];
+  if (segs.length === 0) return '잔여기간 없음';
+  return [
+    `잔여기간 ${res.remainDays}일 (성장계수 반영 ${(res.remainWeighted ?? 0).toFixed(1)}일)`,
+    ...segs.map(
+      (g) => `${g.from} ~ ${g.to} (${g.days}일, ×${g.factor})`
+    ),
+  ].join('\n');
+}
 
-  const requests: OrderRequest[] = [];
-  let currentSizes: string[] = [];
-  let currentModel = "";
-  let currentPrefix = "";
-  let currentColors: string[] = [];
+function buildSteps(res: ModelResult): Step[] {
+  const s = res.setting;
+  const hasRemain = res.remainDays > 0;
+  return [
+    {
+      title: '현재고',
+      desc: 'BMS 현재고입니다 (국내 ZZ + 공용 합산). 0이면 지금 재고가 없다는 뜻입니다.',
+      field: 'stock',
+      digits: 0,
+      warnNeg: true,
+    },
+    {
+      title: `판매일수 (= 판매기간 ${res.periodDays}일 − 품절일수)`,
+      desc: `판매기간 ${res.periodStart} ~ ${res.periodEnd} 중 재고가 있어 판매할 수 있었던 날의 수입니다. 칸에 마우스를 올리면 품절일수가 보입니다. 0이면 일평균을 구할 수 없어 "확인필요"로 표시됩니다.`,
+      field: 'soldDays',
+      digits: 0,
+    },
+    {
+      title: `판매수량 (${res.periodStart} ~ ${res.periodEnd}, 1기만)`,
+      desc: '판매수량 1기 값입니다 (국내 ZZ + 공용 합산). 2기는 사용하지 않습니다.',
+      field: 'qty',
+      digits: 0,
+    },
+    {
+      title: '일 평균 판매량 (= 판매수량 ÷ 판매일수)',
+      desc: '하루에 평균 몇 개가 팔렸는지입니다.',
+      field: 'daily',
+      digits: 2,
+    },
+    {
+      title: hasRemain
+        ? `시즌 잔여기간 예상 판매량 (= 일평균 × 잔여 ${res.remainDays}일${
+            (res.remainWeighted ?? res.remainDays) !== res.remainDays
+              ? `, 성장계수 반영 ${(res.remainWeighted ?? 0).toFixed(1)}일`
+              : ''
+          })`
+        : '잔여기간 예상 판매량 (= 일평균 × 잔여 0일)',
+      desc: hasRemain
+        ? `오늘부터 발주 대상 시작 전까지의 시즌(${s.seasonStart}~${s.seasonEnd}월) 구간에서 팔릴 것으로 예상되는 수량입니다. 구간: ${(res.remainSegments ?? []).map((g) => `${g.from}~${g.to}(${g.days}일, ×${g.factor})`).join(' / ')}. 올해 시즌은 ×1.0, 다음 시즌은 성장계수를 곱합니다.`
+        : `오늘은 시즌(${s.seasonStart}~${s.seasonEnd}월) 밖이거나 시즌 마지막 날이라 남은 판매 기간이 없습니다.`,
+      field: 'forecastRemain',
+      digits: 1,
+    },
+    {
+      title: '다음 입고시 남는 재고 (= 현재고 − 시즌 잔여기간 예상 판매량)',
+      desc: '발주 상품이 들어올 때 남아 있을 재고입니다. 플러스면 다음 시즌에 쓸 수 있는 재고라서 필요 재고에서 빼 줍니다. 마이너스(빨간색)는 시즌이 끝나기 전에 그만큼 부족해진다는 뜻인데, 이미 놓친 판매라서 발주에 포함하지 않고 0으로 취급합니다.',
+      field: 'leftover',
+      digits: 1,
+      warnNeg: true,
+    },
+    {
+      title: `발주 대상기간 예상 판매량 (= 일평균 × ${res.targetDays}일 × ${res.growth})`,
+      desc: `${ymLabel(s.targetStart)} ~ ${ymLabel(s.targetEnd)} 동안 팔릴 것으로 예상되는 수량에 성장계수 ${res.growth}를 곱했습니다.`,
+      field: 'nextForecast',
+      digits: 1,
+    },
+    {
+      title: '필요 재고 (= 대상기간 예상 판매량 − 다음 입고시 남는 재고)',
+      desc: '남는 재고가 플러스일 때만 빼 줍니다. 마이너스일 때는 부족분을 더하지 않고 대상기간 예상 판매량만큼만 필요합니다. 부족분은 발주분이 들어오기 전에 이미 팔리지 못한 수량이라 다음 시즌 수요가 아니기 때문입니다. 필요 재고가 0 이하이면 재고가 충분해서 발주하지 않습니다.',
+      field: 'need',
+      digits: 1,
+      warnNeg: true,
+    },
+    {
+      title: '패킹단위',
+      desc: '발주는 이 단위의 배수로만 가능합니다.',
+      field: 'pack',
+      digits: 0,
+    },
+    {
+      title: '최종 발주수량 (= 필요 재고를 패킹단위로 올림)',
+      desc: '예) 필요 재고 75, 패킹 18 → 72는 모자라므로 90. 필요 재고가 0 이하이면 발주하지 않습니다.',
+      field: 'order',
+      digits: 0,
+    },
+  ];
+}
 
-  for (let r = 0; r < raw.length; r++) {
-    const row = raw[r];
-    const firstCell = String(row[0] ?? "").trim();
+const fmt = (v: any, digits: number) => {
+  if (v === null || v === undefined || v === '') return '';
+  if (typeof v !== 'number') return String(v);
+  return digits === 0
+    ? Math.round(v).toLocaleString()
+    : v.toLocaleString(undefined, {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      });
+};
 
-    if (firstCell.toLowerCase() === "color") {
-      if (currentModel && currentColors.length > 0) {
-        requests.push({
-          model: currentModel,
-          prefix: currentPrefix,
-          colors: [...currentColors],
-          sizes: [...currentSizes],
-        });
-      }
+const DetailTable = memo(function DetailTable({
+  step,
+  res,
+  form,
+  blockIdx,
+}: {
+  step: Step;
+  res: ModelResult;
+  form: OrderForm;
+  blockIdx: number[];
+}) {
+  return (
+    <div className="mb-6">
+      <div className="mb-1 rounded-t-md border border-cyan-500/30 bg-slate-800 p-1.5 text-center text-sm font-bold text-white">
+        {step.title}
+      </div>
+      <p className="mb-1.5 border-x border-cyan-500/20 bg-slate-950/60 px-3 py-1.5 text-[11px] leading-relaxed text-cyan-200/70">
+        💡 {step.desc}
+      </p>
+      {blockIdx.map((bi) => {
+        const sizes = sizesOfBlock(form, bi);
+        return (
+          <div
+            key={bi}
+            className="mb-2 overflow-x-auto rounded-b-md border border-cyan-500/20"
+          >
+            <table className="w-full border-collapse font-mono text-xs">
+              <thead>
+                <tr className="bg-yellow-200/90 text-slate-900">
+                  <th className="sticky left-0 z-10 border border-slate-600/40 bg-yellow-200 p-1.5">
+                    모델명
+                  </th>
+                  {sizes.map((s) => (
+                    <th
+                      key={s}
+                      className="whitespace-nowrap border border-slate-600/40 p-1.5"
+                    >
+                      {s}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {res.rows
+                  .filter((r) => r.block === bi)
+                  .map((row) => (
+                    <tr key={row.rowIndex} className="hover:bg-cyan-500/5">
+                      <td className="sticky left-0 z-10 whitespace-nowrap border border-cyan-500/20 bg-slate-900 p-1.5 font-semibold text-cyan-300">
+                        {row.code}
+                      </td>
+                      {sizes.map((sz) => {
+                        const c = row.cells[sz];
+                        const v = c ? (c[step.field] as any) : null;
+                        const neg =
+                          step.warnNeg && typeof v === 'number' && v <= 0;
+                        const tip =
+                          c && step.field === 'soldDays'
+                            ? `품절 ${c.oosDays}일 (판매기간 ${res.periodDays}일 − 품절 ${c.oosDays}일 = 판매 ${c.soldDays}일)${
+                                c.note ? ' / ' + c.note : ''
+                              }`
+                            : c &&
+                              step.field === 'leftover' &&
+                              c.leftover !== null &&
+                              c.leftover < 0
+                            ? `부족분 ${Math.abs(c.leftover).toFixed(1)}개는 발주에 포함하지 않음 (0으로 계산)`
+                            : undefined;
+                        return (
+                          <td
+                            key={sz}
+                            title={tip}
+                            className={`border border-cyan-500/15 p-1.5 text-right ${
+                              !c
+                                ? 'text-slate-700'
+                                : neg
+                                ? 'font-bold text-cyan-400'
+                                : 'text-cyan-50'
+                            } ${tip ? 'cursor-help' : ''}`}
+                          >
+                            {c ? fmt(v, step.digits) || '-' : '-'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
-      currentSizes = [];
-      for (let c = 1; c < row.length; c++) {
-        const val = String(row[c] ?? "").trim();
-        if (val && isSizeHeader(val)) {
-          currentSizes.push(val);
+const ModelDetail = memo(function ModelDetail({
+  res,
+  form,
+}: {
+  res: ModelResult;
+  form: OrderForm;
+}) {
+  const blockIdx = Array.from(new Set(res.rows.map((r) => r.block)));
+  const steps = useMemo(() => buildSteps(res), [res]);
+
+  if (res.skipped)
+    return (
+      <p className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">
+        계산 제외: {res.skipped}
+      </p>
+    );
+
+  return (
+    <div>
+      <div className="mb-4 flex flex-wrap gap-2 font-mono text-[11px]">
+        {[
+          `판매기간 ${res.periodStart} ~ ${res.periodEnd} (${res.periodDays}일)`,
+          res.remainDays > 0
+            ? `시즌 잔여 ${res.remainDays}일`
+            : '잔여 0일',
+          `발주 대상 ${ymLabel(res.setting.targetStart)} ~ ${ymLabel(
+            res.setting.targetEnd
+          )} (${res.targetDays}일)`,
+          `성장계수 ${res.growth}`,
+        ].map((t) => (
+          <span
+            key={t}
+            title={t.startsWith('시즌 잔여') ? remainTooltip(res) : undefined}
+            className="rounded border border-cyan-500/30 px-2 py-0.5 text-cyan-300/80"
+          >
+            {t}
+          </span>
+        ))}
+      </div>
+      {steps.map((st) => (
+        <DetailTable
+          key={st.title}
+          step={st}
+          res={res}
+          form={form}
+          blockIdx={blockIdx}
+        />
+      ))}
+    </div>
+  );
+});
+
+/* ---------- 메인 ---------- */
+
+export default function Home() {
+  const [mode, setMode] = useState<Mode>('api');
+  const [growth, setGrowth] = useState(1.2);
+  const [form, setForm] = useState<OrderForm | null>(null);
+  const [stockFiles, setStockFiles] = useState<NamedAoa[]>([]);
+  const [statsFiles, setStatsFiles] = useState<NamedAoa[]>([]);
+  const [salesFiles, setSalesFiles] = useState<SalesFile[]>([]);
+  const [apiPeriods, setApiPeriods] = useState<
+    Record<string, { start: string; end: string }>
+  >({});
+  const [oosPeriods, setOosPeriods] = useState<Record<string, OosPeriod>>({});
+  const [settings, setSettings] = useState<Record<string, ModelSetting>>({});
+  const [results, setResults] = useState<ModelResult[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const [warnIdx, setWarnIdx] = useState<number[]>([]);
+  const [alertInfo, setAlertInfo] = useState<AlertInfo | null>(null);
+  const [tab, setTab] = useState<'summary' | 'detail'>('summary');
+  const [detailModel, setDetailModel] = useState('');
+  const [exportDate, setExportDate] = useState('');
+  // 중간 입고내역: 기본은 "없음"(기존 계산 방식)
+  const [noInbound, setNoInbound] = useState(true);
+  const [inboundFiles, setInboundFiles] = useState<InboundFile[]>([]);
+
+  const models = useMemo(
+    () => (form ? Array.from(new Set(form.rows.map((r) => r.model))) : []),
+    [form]
+  );
+
+  const sizesOf = (f: OrderForm, m: string): string[] => {
+    const set = new Set<string>();
+    f.rows
+      .filter((r) => r.model === m)
+      .forEach((r) =>
+        f.blocks[r.block].sizeCols.forEach((s) => set.add(s.size))
+      );
+    return Array.from(set);
+  };
+
+  const modelSizes = useMemo(() => {
+    const out: Record<string, string[]> = {};
+    if (form) models.forEach((m) => (out[m] = sizesOf(form, m)));
+    return out;
+  }, [form, models]);
+
+  // 입고내역 파일별 반영 현황 (지난 입고 / 양식에 없는 사이즈 / 대상 시작 이후 제외)
+  const inboundInfo = useMemo(() => {
+    const today = parseISO(todayStr());
+    const formKeys = new Set<string>();
+    if (form)
+      form.rows.forEach((r) =>
+        form.blocks[r.block].sizeCols.forEach((s) =>
+          formKeys.add(`${r.model}|${r.color}|${s.size}`)
+        )
+      );
+    return inboundFiles.map((f) => {
+      let used = 0;
+      let past = 0;
+      let unmatched = 0;
+      let late = 0;
+      for (const e of f.entries) {
+        if (e.day < today) past++;
+        else if (!formKeys.has(e.key)) unmatched++;
+        else {
+          const st = settings[e.model];
+          if (st && e.day >= parseISO(`${st.targetStart}-01`)) late++;
+          else used++;
         }
       }
-      currentModel = "";
-      currentPrefix = "";
-      currentColors = [];
-      continue;
-    }
-
-    if (!firstCell || !firstCell.includes("-")) continue;
-
-    const parts = firstCell.split("-");
-    if (parts.length >= 3) {
-      const prefix = parts[0];
-      const model = parts[1];
-      const color = parts.slice(2).join("-");
-
-      if (!currentModel) {
-        currentModel = model;
-        currentPrefix = prefix;
-      }
-      currentColors.push(color);
-    }
-  }
-
-  if (currentModel && currentColors.length > 0) {
-    requests.push({
-      model: currentModel,
-      prefix: currentPrefix,
-      colors: currentColors,
-      sizes: currentSizes,
+      return { used, past, unmatched, late };
     });
-  }
+  }, [inboundFiles, form, settings]);
 
-  return requests;
+  const onInbound = (files: File[]) =>
+    withBusy('입고내역 읽는 중...', async () => {
+      setError('');
+      const have = new Set(inboundFiles.map((f) => f.name));
+      const dup: string[] = [];
+      const added: InboundFile[] = [];
+      for (const f of files) {
+        if (have.has(f.name)) {
+          dup.push(f.name);
+          continue;
+        }
+        have.add(f.name);
+        const { aoa } = await readAoa(f);
+        added.push(parseInbound(f.name, aoa));
+      }
+      if (added.length > 0)
+        startTransition(() => setInboundFiles((p) => [...p, ...added]));
+      if (dup.length > 0)
+        setAlertInfo({
+          title: '중복된 입고내역 파일입니다',
+          lines: [
+            '이미 올린 파일과 파일명이 같습니다. 같은 입고분이 두 번 더해지지 않도록 추가하지 않았습니다.',
+          ],
+          items: dup,
+        });
+    });
+
+  /** 계산에 쓸 입고 목록 (체크했으면 null = 기존 방식) */
+  const buildInbound = (): InboundMap | null => {
+    if (noInbound) return null;
+    const map: InboundMap = new Map();
+    for (const f of inboundFiles)
+      for (const e of f.entries) {
+        const arr = map.get(e.key);
+        if (arr) arr.push({ day: e.day, qty: e.qty });
+        else map.set(e.key, [{ day: e.day, qty: e.qty }]);
+      }
+    return map;
+  };
+
+  /** 입고내역이 필요한데 비어 있으면 안내 후 true */
+  const inboundMissing = () => {
+    if (noInbound || inboundFiles.length > 0) return false;
+    setAlertInfo({
+      title: '중간 입고내역 파일이 없습니다',
+      lines: [
+        '"중간 입고내역 없음" 체크를 해제했지만 올린 파일이 없습니다.',
+        '입고내역 파일을 올리거나, 입고가 없으면 다시 "중간 입고내역 없음"을 체크해 주세요.',
+      ],
+    });
+    return true;
+  };
+
+  // 파일 읽기는 상단 "읽는 중" 표시(setBusy) 없이 실행: 페이지 전체 리렌더 2회를 없앰
+  const withBusy = async (_msg: string, fn: () => Promise<void> | void) => {
+    try {
+      await fn();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const onForm = (files: File[]) => {
+    const f = files[0];
+    if (!f) return;
+    return withBusy('발주양식 읽는 중...', async () => {
+      setError('');
+      const { aoa } = await readAoa(f);
+      await nextPaint();
+      const parsed = parseOrderForm(f.name, aoa);
+      startTransition(() => setForm(parsed));
+      const ms = Array.from(new Set(parsed.rows.map((r) => r.model)));
+      if (ms.length === 0) {
+        setAlertInfo({
+          title: '발주양식에서 모델을 찾지 못했습니다',
+          lines: [
+            '모델/색상 행이 하나도 읽히지 않았습니다.',
+            '발주양식 형식이 맞는지, 올바른 시트인지 확인해 주세요.',
+          ],
+        });
+      } else {
+        const noSize = ms.filter((m) => sizesOf(parsed, m).length === 0);
+        if (noSize.length > 0)
+          setAlertInfo({
+            title: '사이즈 열을 찾지 못했습니다',
+            lines: [
+              '아래 모델은 사이즈가 0개로 읽혀 발주수량이 0으로 나옵니다.',
+              '양식의 사이즈 헤더 표기(예: 28W/30L, S, M, L, XL)를 확인해 주세요.',
+            ],
+            items: noSize,
+          });
+      }
+      const next: Record<string, ModelSetting> = {};
+      const per: Record<string, { start: string; end: string }> = {};
+      const oos: Record<string, OosPeriod> = {};
+      const end = todayStr();
+      ms.forEach((m) => {
+        next[m] = defaultSetting(end, sizesOf(parsed, m));
+        per[m] = { start: '', end };
+        oos[m] = { ...autoOosPeriod(per[m]), manual: false };
+      });
+      startTransition(() => {
+        setSettings(next);
+        setApiPeriods(per);
+        setOosPeriods(oos);
+        setResults([]);
+      });
+    });
+  };
+
+  const onMulti =
+    (setter: (fn: (p: NamedAoa[]) => NamedAoa[]) => void, label: string) =>
+    (files: File[]) =>
+      withBusy(`${label} 읽는 중... (큰 파일은 몇 초 걸립니다)`, async () => {
+        const added: NamedAoa[] = [];
+        for (const f of files) {
+          const { aoa } = await readAoa(f);
+          added.push({ name: f.name, aoa });
+          await nextPaint();
+        }
+        startTransition(() => setter((p) => [...p, ...added]));
+      });
+
+  const onSales = (files: File[]) =>
+    withBusy('판매수량 읽는 중...', async () => {
+      const added: SalesFile[] = [];
+      for (const f of files) {
+        const { aoa } = await readAoa(f);
+        const per = defaultPeriod(f.name);
+        added.push({
+          name: f.name,
+          model: detectModelFromFileName(f.name),
+          start: per.start,
+          end: per.end,
+          aoa,
+        });
+      }
+      startTransition(() => setSalesFiles((p) => [...p, ...added]));
+    });
+
+  const patchSales = (i: number, patch: Partial<SalesFile>) =>
+    setSalesFiles((p) => p.map((x, idx) => (idx === i ? { ...x, ...patch } : x)));
+
+  const patchPeriod = (m: string, patch: { start?: string; end?: string }) => {
+    const merged = { ...apiPeriods[m], ...patch };
+    setApiPeriods((p) => ({ ...p, [m]: merged }));
+    // 품절이력 기간을 직접 수정하지 않았다면 판매기간에 맞춰 자동 갱신
+    setOosPeriods((o) =>
+      o[m]?.manual
+        ? o
+        : { ...o, [m]: { ...autoOosPeriod(merged), manual: false } }
+    );
+  };
+
+  const patchOos = (m: string, patch: { start?: string; end?: string }) =>
+    setOosPeriods((o) => ({
+      ...o,
+      [m]: { ...o[m], ...patch, manual: true },
+    }));
+
+  const resetOos = (m: string) =>
+    setOosPeriods((o) => ({
+      ...o,
+      [m]: { ...autoOosPeriod(apiPeriods[m]), manual: false },
+    }));
+
+  const updateSetting = useCallback(
+    (m: string, patch: Partial<ModelSetting>) =>
+      setSettings((p) => {
+        const next = { ...p[m], ...patch };
+        // 시즌을 처음 입력했고 발주 대상이 비어 있으면 다음 시즌으로 채워 준다
+        if (
+          ('seasonStart' in patch || 'seasonEnd' in patch) &&
+          validSeason(next.seasonStart, next.seasonEnd) &&
+          !next.targetStart &&
+          !next.targetEnd
+        ) {
+          Object.assign(
+            next,
+            targetFor(todayStr(), next.seasonStart, next.seasonEnd)
+          );
+        }
+        return { ...p, [m]: next };
+      }),
+    []
+  );
+
+  /** 계산 전 필수 설정(시즌·발주 대상·사이즈) 점검. 문제가 있으면 안내 후 true */
+  const settingsInvalid = () => {
+    if (!form) return true;
+    const noSeason = models.filter(
+      (m) => !settings[m] || !validSeason(settings[m].seasonStart, settings[m].seasonEnd)
+    );
+    if (noSeason.length > 0) {
+      setAlertInfo({
+        title: '시즌(월)을 입력해 주세요',
+        lines: [
+          '시즌은 기본값이 없어 직접 입력해야 합니다.',
+          '모델 설정의 "시즌(월)"에 시작월~종료월(1~12)을 넣어 주세요.',
+        ],
+        items: noSeason,
+        example: '예)  3 ~ 9',
+      });
+      return true;
+    }
+    const noTarget = models.filter(
+      (m) =>
+        !settings[m].targetStart ||
+        !settings[m].targetEnd ||
+        settings[m].targetStart > settings[m].targetEnd
+    );
+    if (noTarget.length > 0) {
+      setAlertInfo({
+        title: '발주 대상 기간을 확인해 주세요',
+        lines: [
+          '발주 대상 시작·종료월을 모두 입력해야 하고,',
+          '시작월은 종료월보다 늦을 수 없습니다.',
+        ],
+        items: noTarget.map(
+          (m) =>
+            `${m}: ${settings[m].targetStart || '?'} ~ ${settings[m].targetEnd || '?'}`
+        ),
+      });
+      return true;
+    }
+    const noSize = models.filter((m) => sizesOf(form, m).length === 0);
+    if (noSize.length > 0) {
+      setAlertInfo({
+        title: '사이즈 열을 찾지 못했습니다',
+        lines: [
+          '아래 모델은 사이즈가 0개라 발주수량이 0으로 나옵니다.',
+          '양식의 사이즈 헤더 표기(예: 28W/30L, S, M, L, XL)를 확인해 주세요.',
+        ],
+        items: noSize,
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const setPack = useCallback(
+    (m: string, size: string, v: number) =>
+      setSettings((p) => ({
+        ...p,
+        [m]: { ...p[m], pack: { ...p[m].pack, [size]: v } },
+      })),
+    []
+  );
+
+  const setAllPack = useCallback(
+    (m: string, v: number) =>
+      setSettings((p) => {
+        const pack: Record<string, number> = {};
+        Object.keys(p[m].pack).forEach((s) => (pack[s] = v));
+        return { ...p, [m]: { ...p[m], pack } };
+      }),
+    []
+  );
+
+  const canRun =
+    !!form &&
+    (mode === 'api' ||
+      (stockFiles.length > 0 &&
+        statsFiles.length > 0 &&
+        salesFiles.length > 0));
+
+  const focusSalesModel = (idx: number) => {
+    setTimeout(() => {
+      document
+        .getElementById(`sales-model-${idx}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      document.getElementById(`sales-model-input-${idx}`)?.focus();
+    }, 60);
+  };
+
+  const closeAlert = useCallback(() => {
+    setAlertInfo((cur) => {
+      if (cur && cur.focusIdx !== undefined) focusSalesModel(cur.focusIdx);
+      return null;
+    });
+  }, []);
+
+  const finish = (res: ModelResult[]) => {
+    setResults(res);
+    setDetailModel(res[0]?.model ?? '');
+    const ends = res.map((r) => r.periodEnd).filter(Boolean).sort();
+    setExportDate(ends[ends.length - 1] ?? todayStr());
+    setTimeout(
+      () =>
+        document
+          .getElementById('result')
+          ?.scrollIntoView({ behavior: 'smooth' }),
+      50
+    );
+  };
+
+  /* ----- BMS API 방식 ----- */
+  const runApi = () => {
+    if (!form) return;
+    if (settingsInvalid()) return;
+    const bad = models.filter((m) => {
+      const p = apiPeriods[m];
+      return !p || !p.start || !p.end || p.start > p.end;
+    });
+    if (bad.length > 0) {
+      setAlertInfo({
+        title: '판매 기간을 확인해 주세요',
+        lines: [
+          '시작일과 종료일을 모두 입력해야 하고,',
+          '시작일은 종료일보다 늦을 수 없습니다.',
+        ],
+        items: bad,
+      });
+      return;
+    }
+    const today = todayStr();
+    const future = models.filter((m) => apiPeriods[m].end > today);
+    if (future.length > 0) {
+      setAlertInfo({
+        title: '판매 종료일이 미래 날짜입니다',
+        lines: [
+          `오늘(${today})보다 뒤의 날짜는 판매 데이터가 없어`,
+          '일평균이 낮게 계산되고 발주수량이 적게 나옵니다.',
+          '종료일을 오늘 이전으로 수정해 주세요.',
+        ],
+        items: future.map((m) => `${m}: 종료일 ${apiPeriods[m].end}`),
+      });
+      return;
+    }
+    const tooLong = models.filter(
+      (m) => diffDays(apiPeriods[m].start, apiPeriods[m].end) > 365
+    );
+    if (tooLong.length > 0) {
+      setAlertInfo({
+        title: '조회 기간이 너무 깁니다',
+        lines: ['판매수량 조회는 최대 12개월까지만 가능합니다.'],
+        items: tooLong.map(
+          (m) => `${m}: ${apiPeriods[m].start} ~ ${apiPeriods[m].end}`
+        ),
+      });
+      return;
+    }
+    const badOos = models.filter((m) => {
+      const o = oosPeriods[m];
+      const p = apiPeriods[m];
+      return (
+        !o ||
+        !o.start ||
+        !o.end ||
+        o.start > o.end ||
+        o.start > p.start ||
+        o.end < p.end
+      );
+    });
+    if (badOos.length > 0) {
+      setAlertInfo({
+        title: '품절이력 조회 기간을 확인해 주세요',
+        lines: [
+          '품절이력 기간은 판매기간 전체를 포함해야 합니다.',
+          '(시작일은 판매 시작일 이전, 종료일은 판매 종료일 이후)',
+        ],
+        items: badOos.map(
+          (m) =>
+            `${m}: 품절이력 ${oosPeriods[m]?.start || '?'} ~ ${
+              oosPeriods[m]?.end || '?'
+            } / 판매 ${apiPeriods[m].start} ~ ${apiPeriods[m].end}`
+        ),
+      });
+      return;
+    }
+    const oosTooLong = models.filter(
+      (m) => diffDays(oosPeriods[m].start, oosPeriods[m].end) > 365
+    );
+    if (oosTooLong.length > 0) {
+      setAlertInfo({
+        title: '품절이력 조회 기간이 너무 깁니다',
+        lines: ['통계지원 조회는 최대 12개월까지만 가능합니다.'],
+        items: oosTooLong.map(
+          (m) => `${m}: ${oosPeriods[m].start} ~ ${oosPeriods[m].end}`
+        ),
+      });
+      return;
+    }
+
+    if (inboundMissing()) return;
+    const inboundMap = buildInbound();
+    return withBusy('BMS에서 데이터를 불러오는 중... (최대 수십 초)', async () => {
+      setError('');
+      setBusy('BMS 불러오는 중... 현재고');
+      try {
+      const stock = await fetchStock(models, yesterdayStr());
+      const stats = new Map<string, StatEntry>();
+      const res: ModelResult[] = [];
+      for (const m of models) {
+        const p = apiPeriods[m];
+        setBusy(`BMS 불러오는 중... ${m} 판매수량`);
+        const rawSales = await fetchSales(m, p.start, p.end);
+        setBusy(`BMS 불러오는 중... ${m} 품절이력`);
+        const o = oosPeriods[m];
+        await fetchStats(m, o.start, o.end, stats);
+        const sales = pruneSales(rawSales, stock);
+        res.push(
+          calculateModel(
+            form,
+            m,
+            settings[m],
+            { start: p.start, end: p.end },
+            growth,
+            stock,
+            sales,
+            stats,
+            inboundMap
+          )
+        );
+      }
+      finish(res);
+      } finally {
+        setBusy('');
+      }
+    });
+  };
+
+  /* ----- 엑셀 업로드 방식 ----- */
+  const runExcel = () => {
+    if (!form) return;
+    if (settingsInvalid()) return;
+
+    const empty = salesFiles
+      .map((f, i) => (normalizeModel(f.model) === '' ? i : -1))
+      .filter((i) => i >= 0);
+    if (empty.length > 0) {
+      setWarnIdx(empty);
+      setAlertInfo({
+        title: '모델명이 비어 있습니다',
+        lines: [
+          '판매수량 파일의 모델명을 입력해 주세요.',
+          '브랜드(CQ-)는 빼고 모델명만 적습니다.',
+        ],
+        items: empty.map((i) => salesFiles[i].name),
+        example: '예)  TXP441',
+        focusIdx: empty[0],
+      });
+      return;
+    }
+
+    const badPeriod = salesFiles
+      .map((f, i) => (!f.start || !f.end || f.start > f.end ? i : -1))
+      .filter((i) => i >= 0);
+    if (badPeriod.length > 0) {
+      setWarnIdx(badPeriod);
+      setAlertInfo({
+        title: '판매 기간을 확인해 주세요',
+        lines: [
+          '시작일과 종료일을 모두 입력해야 하고,',
+          '시작일은 종료일보다 늦을 수 없습니다.',
+        ],
+        items: badPeriod.map(
+          (i) =>
+            `${salesFiles[i].name} → ${salesFiles[i].start || '?'} ~ ${
+              salesFiles[i].end || '?'
+            }`
+        ),
+        example: 'BMS에서 판매수량을 받을 때 정한 기간을 그대로 입력',
+        focusIdx: badPeriod[0],
+      });
+      return;
+    }
+
+    const unmatched = salesFiles
+      .map((f, i) => (models.includes(normalizeModel(f.model)) ? -1 : i))
+      .filter((i) => i >= 0);
+    if (unmatched.length === salesFiles.length) {
+      setWarnIdx(unmatched);
+      setAlertInfo({
+        title: '모델명이 일치하지 않습니다',
+        lines: [
+          '입력한 모델명이 발주양식의 모델과 다릅니다.',
+          '오타가 없는지 확인해 주세요.',
+        ],
+        items: [
+          `발주양식 모델: ${models.join(', ')}`,
+          ...unmatched.map(
+            (i) => `${salesFiles[i].name} → 입력값: ${salesFiles[i].model}`
+          ),
+        ],
+        example: '예)  CQ-TXP441-ZZBLK  →  TXP441',
+        focusIdx: unmatched[0],
+      });
+      return;
+    }
+
+    // 판매 종료일이 미래인 파일
+    const today = todayStr();
+    const futureIdx = salesFiles
+      .map((f, i) => (f.end > today ? i : -1))
+      .filter((i) => i >= 0);
+    if (futureIdx.length > 0) {
+      setWarnIdx(futureIdx);
+      setAlertInfo({
+        title: '판매 종료일이 미래 날짜입니다',
+        lines: [
+          `오늘(${today})보다 뒤의 날짜는 판매 데이터가 없어`,
+          '일평균이 낮게 계산되고 발주수량이 적게 나옵니다.',
+          '종료일을 오늘 이전으로 수정해 주세요.',
+        ],
+        items: futureIdx.map(
+          (i) => `${salesFiles[i].name} → 종료일 ${salesFiles[i].end}`
+        ),
+        focusIdx: futureIdx[0],
+      });
+      return;
+    }
+
+    // 일부 모델만 누락/불일치한 경우 확인
+    const uploaded = new Set(salesFiles.map((f) => normalizeModel(f.model)));
+    const missingModels = models.filter((m) => !uploaded.has(m));
+    if (unmatched.length > 0 || missingModels.length > 0) {
+      const msg = [
+        '판매수량 파일이 일부 맞지 않습니다.',
+        '',
+        ...(missingModels.length > 0
+          ? [`판매수량 파일이 없는 모델 (결과에서 제외됨): ${missingModels.join(', ')}`]
+          : []),
+        ...(unmatched.length > 0
+          ? [
+              `발주양식에 없는 모델명의 파일 (무시됨): ${unmatched
+                .map((i) => `${salesFiles[i].name}(${salesFiles[i].model})`)
+                .join(', ')}`,
+            ]
+          : []),
+        '',
+        '이대로 계산을 진행할까요?',
+      ].join('\n');
+      if (!window.confirm(msg)) {
+        setWarnIdx(unmatched);
+        if (unmatched.length > 0) focusSalesModel(unmatched[0]);
+        return;
+      }
+    }
+    setWarnIdx([]);
+    if (inboundMissing()) return;
+    const inboundMap = buildInbound();
+
+    return withBusy('계산 중...', () => {
+      setError('');
+      const stock = new Map<string, number>();
+      for (const f of stockFiles) {
+        parseStock(f.aoa, f.name).forEach((v, k) =>
+          stock.set(k, (stock.get(k) ?? 0) + v)
+        );
+      }
+      const stats = new Map<string, StatEntry>();
+      for (const f of statsFiles) parseStats(f.aoa, stats);
+
+      const salesByModel = new Map<string, Map<string, number>>();
+      const periodByModel = new Map<string, Period>();
+      for (const sf of salesFiles) {
+        const m = normalizeModel(sf.model);
+        if (!m) continue;
+        salesByModel.set(m, parseSales(sf.aoa, m));
+        periodByModel.set(m, { start: sf.start, end: sf.end });
+      }
+
+      finish(
+        models.map((m) =>
+          calculateModel(
+            form,
+            m,
+            settings[m],
+            periodByModel.get(m) ?? null,
+            growth,
+            stock,
+            salesByModel.get(m) ?? null,
+            stats,
+            inboundMap
+          )
+        )
+      );
+    });
+  };
+
+  const run = () => (mode === 'api' ? runApi() : runExcel());
+
+  const grandTotal = useMemo(
+    () => results.reduce((a, r) => a + modelTotalOf(r), 0),
+    [results]
+  );
+  const okModelCount = results.filter((r) => !r.skipped).length;
+
+  const steps =
+    mode === 'api'
+      ? [!!form, true]
+      : [
+          !!form,
+          stockFiles.length > 0,
+          statsFiles.length > 0,
+          salesFiles.length > 0,
+        ];
+  const stepLabels =
+    mode === 'api'
+      ? ['발주양식', 'BMS API']
+      : ['발주양식', '현재고', '통계지원', '판매수량'];
+  const ready = steps.filter(Boolean).length;
+  const total = steps.length;
+
+  const detailRes = results.find((r) => r.model === detailModel) ?? results[0];
+
+  return (
+    <div className={`min-h-screen px-4 pb-20 pt-10 text-cyan-50${busy ? ' fx-busy' : ''}`}>
+      <div className="pointer-events-none fixed inset-0 -z-10" style={bgStyle} />
+
+      {alertInfo && <HudAlert info={alertInfo} onClose={closeAlert} />}
+
+      {busy && (
+        <div className="fixed inset-x-0 top-0 z-50 flex items-center justify-center gap-3 border-b border-cyan-400/60 bg-slate-950 px-4 py-2 font-mono text-sm text-cyan-300">
+          <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+          {busy}
+          <span className="fx-loadbar" aria-hidden="true" />
+        </div>
+      )}
+
+      <main className="mx-auto max-w-5xl">
+        <header className="fx-header relative mb-8 text-center">
+          <p className="mb-3">
+            <span className="fx-created">Created by 최준식</span>
+          </p>
+          <div className="fx-reactor mx-auto mb-5" aria-hidden="true">
+            <svg viewBox="0 0 200 200" width="100%" height="100%">
+              <defs>
+                <radialGradient id="rx-core" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#ffffff" />
+                  <stop offset="55%" stopColor="#e0faff" />
+                  <stop offset="100%" stopColor="#67e8f9" />
+                </radialGradient>
+                <linearGradient id="rx-metal" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stopColor="#e4e4e7" />
+                  <stop offset="35%" stopColor="#71717a" />
+                  <stop offset="65%" stopColor="#3f3f46" />
+                  <stop offset="100%" stopColor="#a1a1aa" />
+                </linearGradient>
+                <filter id="rx-glow" x="-50%" y="-50%" width="200%" height="200%">
+                  <feGaussianBlur stdDeviation="2.5" result="b" />
+                  <feMerge>
+                    <feMergeNode in="b" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+                <radialGradient id="rx-halo" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#67e8f9" stopOpacity="1" />
+                  <stop offset="60%" stopColor="#22d3ee" stopOpacity="0.45" />
+                  <stop offset="100%" stopColor="#22d3ee" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+
+              <circle cx="100" cy="100" r="94" fill="#070d10" stroke="url(#rx-metal)" strokeWidth="8" />
+              <circle cx="100" cy="100" r="84" fill="none" stroke="#22d3ee" strokeOpacity="0.5" strokeWidth="1.5" />
+              <circle cx="100" cy="100" r="76" fill="#04141b" />
+
+              {Array.from({ length: 10 }).map((_, i) => {
+                const rO = 70, rI = 48;
+                const a0 = ((i * 36 + 5) * Math.PI) / 180;
+                const a1 = ((i * 36 + 31) * Math.PI) / 180;
+                const pt = (r: number, a: number) => `${(100 + r * Math.sin(a)).toFixed(2)} ${(100 - r * Math.cos(a)).toFixed(2)}`;
+                const d = `M ${pt(rO, a0)} A ${rO} ${rO} 0 0 1 ${pt(rO, a1)} L ${pt(rI, a1)} A ${rI} ${rI} 0 0 0 ${pt(rI, a0)} Z`;
+                return (
+                  <g key={i}>
+                    <path d={d} fill="#1c2a30" stroke="url(#rx-metal)" strokeWidth="1.5" />
+                    <path d={d} fill="#e0faff" className="fx-rx-coil" style={{ '--i': i } as React.CSSProperties} />
+                  </g>
+                );
+              })}
+
+              <circle cx="100" cy="100" r="44" fill="#031a24" stroke="#e0faff" strokeWidth="3" filter="url(#rx-glow)" />
+              <circle cx="100" cy="100" r="30" fill="none" stroke="#67e8f9" strokeWidth="2" className="fx-rx-ripple" />
+              <circle cx="100" cy="100" r="30" fill="none" stroke="#67e8f9" strokeWidth="2" className="fx-rx-ripple fx-rx-ripple2" />
+              <circle cx="100" cy="100" r="40" fill="url(#rx-halo)" className="fx-rx-halo" />
+              <circle cx="100" cy="100" r="20" fill="url(#rx-core)" className="fx-rx-core" />
+            </svg>
+          </div>
+          <h1
+            className="text-3xl font-extrabold tracking-[0.25em]"
+            style={{ color: '#e0faff', textShadow: `0 0 8px ${CYAN}, 0 0 22px ${CYAN}` }}
+          >
+            발주 자동화 시스템
+          </h1>
+          <p className="mt-2 font-mono text-xs tracking-[0.3em] text-cyan-400">
+            ORDER AUTOMATION PROTOCOL
+          </p>
+          <div className="fx-headline" aria-hidden="true" />
+        </header>
+
+        <div className="mx-auto max-w-4xl">
+          <div className="mb-3 flex gap-2">
+            {(
+              [
+                ['api', '🛰️ BMS API로 불러오기'],
+                ['excel', '📁 엑셀 업로드'],
+              ] as [Mode, string][]
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                onClick={() => setMode(k)}
+                className={`flex-1 rounded-lg border px-4 py-2 font-mono text-sm font-bold transition ${
+                  mode === k
+                    ? 'border-cyan-400 bg-cyan-400/15 text-cyan-300 shadow-[0_0_12px_rgba(103,232,249,0.4)]'
+                    : 'border-cyan-500/30 text-cyan-300/70 hover:bg-cyan-500/10'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className={`${panel} mb-2 px-5 py-3`}>
+            <Corners />
+            <div className="mb-2 flex items-center justify-between font-mono text-xs">
+              <span className="text-cyan-300">SYSTEM STATUS</span>
+              <span style={{ color: ready === total ? '#22d3ee' : GOLD }}>
+                {ready === total
+                  ? 'ALL SYSTEMS READY'
+                  : `${ready} / ${total} LOADED`}
+              </span>
+            </div>
+            <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full transition-all duration-500"
+                style={{
+                  width: `${(ready / total) * 100}%`,
+                  background: `linear-gradient(90deg, #0891b2, #22d3ee, #a5f3fc)`,
+                  boxShadow: `0 0 10px #22d3ee`,
+                }}
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {stepLabels.map((l, i) => (
+                <span
+                  key={l}
+                  className={`rounded border px-2.5 py-1 font-mono text-[11px] ${
+                    steps[i]
+                      ? 'border-cyan-400/60 bg-cyan-400/10 text-cyan-300'
+                      : 'border-slate-600 text-slate-500'
+                  }`}
+                >
+                  {steps[i] ? '● ' : '○ '}
+                  {l}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {error && (
+            <div className="mt-4 rounded-md border border-red-500/50 bg-red-500/10 p-3 font-mono text-sm text-red-300">
+              ⚠ {error}
+            </div>
+          )}
+
+          <Hint
+            action={
+              <button
+                onClick={downloadTemplate}
+                className="rounded-md border border-cyan-400/60 bg-cyan-400/10 px-3 py-1 font-mono text-[11px] font-bold text-cyan-300 shadow-[0_0_8px_rgba(103,232,249,0.3)] transition hover:bg-cyan-400/25"
+              >
+                ⬇ 양식 다운로드
+              </button>
+            }
+          >
+            발주양식 (Color 열 + 사이즈 헤더가 있는 엑셀 · 모델별로 여러 표 가능)
+          </Hint>
+          <DropZone
+            title="발주양식"
+            icon="📝"
+            text="파일을 드래그하거나 클릭하세요"
+            done={!!form}
+            onFiles={onForm}
+          >
+            {form && (
+              <FileChip
+                name={`${form.fileName} · 모델 ${models.join(', ')} · 표 ${form.blocks.length}개 · ${form.rows.length}행`}
+                onRemove={() => {
+                  setForm(null);
+                  setResults([]);
+                }}
+              />
+            )}
+          </DropZone>
+
+          {/* ----- 중간 입고내역 ----- */}
+          <div className={`${panel} mt-4 p-4`}>
+            <Corners />
+            <label className="flex cursor-pointer items-center gap-2 font-mono text-sm font-bold text-cyan-100">
+              <input
+                type="checkbox"
+                checked={noInbound}
+                onChange={(e) => {
+                  setNoInbound(e.target.checked);
+                  setResults([]);
+                }}
+                className="h-4 w-4 accent-cyan-400"
+              />
+              중간 입고내역 없음
+            </label>
+            <p className="mt-1 text-[11px] text-cyan-300/60">
+              {noInbound
+                ? '지금 방식대로 계산합니다. 발주 대상 전에 들어오는 입고가 있으면 체크를 해제하고 입고내역을 올려 주세요.'
+                : '입고일은 파일의 "입고예정일"(B열)에서 자동으로 읽습니다. 시즌 월만 판매되는 것으로 보고 입고분을 반영해 계산합니다. 미국직출이 1인 줄은 제외합니다.'}
+            </p>
+            {!noInbound && (
+              <p className="mt-2 rounded border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-[12px] font-bold text-amber-200">
+                ⚠️ 오늘 입고되는 내역이 있으면 BMS 현재고에 이미 반영됐는지 확인하고 진행하세요. 반영됐는데 파일에 또 넣으면 같은 물량이 두 번 더해져요.
+              </p>
+            )}
+            {!noInbound && (
+              <DropZone
+                title="중간 입고내역"
+                icon="🚚"
+                text="파일을 드래그하거나 클릭하세요 (여러 개 가능)"
+                multiple
+                done={inboundFiles.length > 0}
+                onFiles={onInbound}
+              >
+                {inboundFiles.map((f, i) => {
+                  const info = inboundInfo[i];
+                  return (
+                    <FileChip
+                      key={f.name}
+                      name={`${f.name} · 입고일 ${
+                        f.days.length > 0
+                          ? f.days.map((d) => dayToISO(d)).join(', ')
+                          : '없음'
+                      }`}
+                      extra={
+                        <span className="text-[11px] text-cyan-300/80">
+                          반영 {info?.used ?? 0}건
+                          {info && info.past > 0 && ` · 지난 입고 ${info.past}건 제외(이미 현재고에 포함)`}
+                          {info && info.unmatched > 0 && ` · 양식에 없는 모델/사이즈 ${info.unmatched}건 무시`}
+                          {info && info.late > 0 && ` · 대상 시작 이후 ${info.late}건 제외`}
+                          {f.usSkipped > 0 && ` · 미국직출 ${f.usSkipped}줄 제외`}
+                        </span>
+                      }
+                      onRemove={() => {
+                        setInboundFiles((p) => p.filter((_, x) => x !== i));
+                        setResults([]);
+                      }}
+                    />
+                  );
+                })}
+              </DropZone>
+            )}
+          </div>
+
+          {mode === 'api' && (
+            <div className={`${panel} mt-6 p-4`}>
+              <Corners />
+              <h2 className="mb-1 font-mono text-xs tracking-widest text-cyan-400">
+                [BMS API · 모델별 판매기간]
+              </h2>
+              <p className="mb-3 text-[11px] text-cyan-300/60">
+                현재고는 어제 기준으로, 판매수량은 판매기간으로, 품절이력은
+                품절이력 조회기간으로 BMS에서 자동으로 불러옵니다. 품절이력
+                기간은 판매 시작 60일 전부터가 기본값입니다. (각 조회 기간 최대
+                12개월)
+              </p>
+              {models.length === 0 ? (
+                <p className="text-sm text-slate-500">
+                  발주양식을 올리면 모델별 기간 입력칸이 나타납니다.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {models.map((m) => (
+                    <div
+                      key={m}
+                      className="space-y-2 rounded-md border border-cyan-500/20 bg-slate-950/70 px-3 py-2"
+                    >
+                     <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="w-24 font-mono text-sm font-bold"
+                        style={{ color: '#a5f3fc' }}
+                      >
+                        {m}
+                      </span>
+                      <span className="w-20 text-[11px] text-cyan-300/70">
+                        판매기간
+                      </span>
+                      <input
+                        type="date"
+                        value={apiPeriods[m]?.start ?? ''}
+                        onChange={(e) =>
+                          patchPeriod(m, { start: e.target.value })
+                        }
+                        className={inputCls}
+                      />
+                      ~
+                      <input
+                        type="date"
+                        value={apiPeriods[m]?.end ?? ''}
+                        onChange={(e) =>
+                          patchPeriod(m, { end: e.target.value })
+                        }
+                        className={inputCls}
+                      />
+                     </div>
+                     <div className="flex flex-wrap items-center gap-2">
+                      <span className="w-24" />
+                      <span className="w-20 text-[11px] text-cyan-300/80">
+                        품절이력 조회
+                      </span>
+                      <input
+                        type="date"
+                        value={oosPeriods[m]?.start ?? ''}
+                        onChange={(e) => patchOos(m, { start: e.target.value })}
+                        className={inputCls}
+                      />
+                      ~
+                      <input
+                        type="date"
+                        value={oosPeriods[m]?.end ?? ''}
+                        onChange={(e) => patchOos(m, { end: e.target.value })}
+                        className={inputCls}
+                      />
+                      <span className="text-[11px] text-cyan-300/50">
+                        {oosPeriods[m]?.manual ? '직접 수정됨' : '자동 (판매 시작 −60일)'}
+                      </span>
+                      {oosPeriods[m]?.manual && (
+                        <button
+                          type="button"
+                          onClick={() => resetOos(m)}
+                          className="rounded border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/10"
+                        >
+                          자동으로 되돌리기
+                        </button>
+                      )}
+                     </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {mode === 'excel' && (
+            <>
+              <Hint>
+                BMS &gt; 상품관리 &gt; 상품조회 &gt; 재고 표시 &gt; 그리드
+                데이터 엑셀파일 다운
+              </Hint>
+              <DropZone
+                title="BMS 현재고 (상품조회)"
+                icon="📦"
+                text="파일을 드래그하거나 클릭하세요 (여러 개 가능)"
+                multiple
+                done={stockFiles.length > 0}
+                onFiles={onMulti(setStockFiles, '현재고')}
+              >
+                {stockFiles.map((f, i) => (
+                  <FileChip
+                    key={i}
+                    name={f.name}
+                    onRemove={() =>
+                      setStockFiles((p) => p.filter((_, x) => x !== i))
+                    }
+                  />
+                ))}
+              </DropZone>
+
+              <Hint>
+                BMS &gt; 통계지원 &gt; 재고변동 &gt; 판매 시작일 60일 전 ~ 판매
+                종료일 기간 지정 &gt; 엑셀파일 다운
+              </Hint>
+              <DropZone
+                title="통계지원 (재고변동 → 품절일수)"
+                icon="📉"
+                text="파일을 드래그하거나 클릭하세요 (여러 개 가능)"
+                multiple
+                done={statsFiles.length > 0}
+                onFiles={onMulti(setStatsFiles, '통계지원')}
+              >
+                {statsFiles.map((f, i) => (
+                  <FileChip
+                    key={i}
+                    name={f.name}
+                    onRemove={() =>
+                      setStatsFiles((p) => p.filter((_, x) => x !== i))
+                    }
+                  />
+                ))}
+              </DropZone>
+
+              <Hint>
+                BMS &gt; 발주관리 &gt; 발주계산 &gt; 모델명 검색 &gt; 몰 주문일
+                기간 설정 &gt; 판매수량 클릭 &gt; 그리드 데이터 엑셀파일 다운
+                (모델별 1개씩) · 아래에 받을 때 정한 기간을 그대로 입력
+              </Hint>
+              <DropZone
+                title="판매데이터 (1기만 사용)"
+                icon="📊"
+                text="파일을 드래그하거나 클릭하세요 (여러 개 가능)"
+                multiple
+                done={salesFiles.length > 0}
+                onFiles={onSales}
+              >
+                {salesFiles.map((f, i) => (
+                  <div key={i}>
+                    <FileChip
+                      id={`sales-model-${i}`}
+                      warn={warnIdx.includes(i)}
+                      name={f.name}
+                      extra={
+                        <span className="flex flex-wrap items-center gap-2">
+                          <input
+                            id={`sales-model-input-${i}`}
+                            value={f.model}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              const v = e.target.value.toUpperCase();
+                              patchSales(i, { model: v });
+                              if (v.trim() !== '')
+                                setWarnIdx((w) => w.filter((x) => x !== i));
+                            }}
+                            placeholder="예: TXP441"
+                            className={`${inputCls} w-28 text-center font-semibold ${
+                              warnIdx.includes(i) ? '!border-red-400' : ''
+                            }`}
+                          />
+                          <span className="text-[11px] text-cyan-300">
+                            ← 브랜드(CQ-) 제외하고 모델명만 입력
+                          </span>
+                          <span className="flex items-center gap-1 text-[11px] text-cyan-300/80">
+                            판매기간
+                            <input
+                              type="date"
+                              value={f.start}
+                              onChange={(e) =>
+                                patchSales(i, { start: e.target.value })
+                              }
+                              className={inputCls}
+                            />
+                            ~
+                            <input
+                              type="date"
+                              value={f.end}
+                              onChange={(e) =>
+                                patchSales(i, { end: e.target.value })
+                              }
+                              className={inputCls}
+                            />
+                          </span>
+                        </span>
+                      }
+                      onRemove={() => {
+                        setSalesFiles((p) => p.filter((_, x) => x !== i));
+                        setWarnIdx([]);
+                      }}
+                    />
+                  </div>
+                ))}
+              </DropZone>
+            </>
+          )}
+
+          <div className={`${panel} mt-8 p-4`}>
+            <Corners />
+            <h2 className="mb-3 font-mono text-xs tracking-widest text-cyan-400">
+              [GLOBAL PARAMETERS]
+            </h2>
+            <div className="flex flex-wrap items-center gap-6 text-sm">
+              <label className="flex items-center gap-2 text-cyan-100/80">
+                성장계수
+                <input
+                  type="number"
+                  step="0.1"
+                  value={growth}
+                  onChange={(e) => setGrowth(Number(e.target.value))}
+                  className={`${inputCls} w-20`}
+                />
+              </label>
+              <span className="text-[11px] text-cyan-300/60">
+                다음 시즌 예상 판매량에 곱하는 값 (기본 1.2)
+              </span>
+            </div>
+          </div>
+
+          {form && (
+            <div className="mt-6">
+              <h2 className="mb-3 font-mono text-xs tracking-widest text-cyan-400">
+                // MODEL CONFIGURATION
+              </h2>
+              <div className="space-y-3">
+                {models.map((m) =>
+                  settings[m] ? (
+                    <ModelCard
+                      key={m}
+                      model={m}
+                      s={settings[m]}
+                      sizes={modelSizes[m] ?? []}
+                      onPatch={updateSetting}
+                      onPack={setPack}
+                      onAllPack={setAllPack}
+                    />
+                  ) : null
+                )}
+              </div>
+            </div>
+          )}
+
+          <button
+            disabled={!canRun || !!busy}
+            onClick={run}
+            className="fx-cta mt-8 w-full rounded-xl border-2 py-4 text-lg font-extrabold tracking-[0.3em] transition-shadow disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-slate-900 disabled:text-slate-600 disabled:shadow-none enabled:border-cyan-400 enabled:bg-gradient-to-r enabled:from-cyan-600 enabled:to-cyan-500 enabled:text-white enabled:shadow-[0_0_22px_rgba(34,211,238,0.6)] enabled:hover:shadow-[0_0_34px_rgba(103,232,249,0.8)]"
+          >
+            {mode === 'api' ? '⚡ 발주 계산하기' : '⚡ 발주 계산하기'}
+          </button>
+          {!canRun && (
+            <p className="mt-2 text-center font-mono text-xs text-slate-500">
+              {mode === 'api'
+                ? '발주양식을 올리면 활성화됩니다'
+                : '4개 파일을 모두 올리면 활성화됩니다'}
+            </p>
+          )}
+        </div>
+
+        {form && results.length > 0 && (
+          <section id="result" className="mt-10">
+            <div
+              className={`${panel} mb-4 flex flex-wrap items-center justify-between gap-3 p-4`}
+            >
+              <Corners />
+              <div className="flex flex-wrap items-center gap-6">
+                <div>
+                  <div className="font-mono text-xs tracking-widest text-cyan-400">
+                    TOTAL ORDER QUANTITY
+                  </div>
+                  <div
+                    className="text-4xl font-extrabold"
+                    style={{ color: '#e0faff', textShadow: `0 0 8px ${CYAN}, 0 0 22px ${CYAN}` }}
+                  >
+                    <CountUp value={grandTotal} />
+                    <span className="ml-1 text-base font-semibold">개</span>
+                  </div>
+                </div>
+                <div className="rounded border border-cyan-400/60 bg-cyan-400/10 px-3 py-1.5 font-mono text-xs text-cyan-300">
+                  {okModelCount}개 모델 총 발주수량{' '}
+                  <b className="text-base">{grandTotal.toLocaleString()}</b>
+                </div>
+              </div>
+              <button
+                onClick={() => exportWorkbook(form, results, exportDate)}
+                className="rounded-lg border border-cyan-500 bg-cyan-500/10 px-5 py-2.5 font-bold text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.4)] transition hover:bg-cyan-500/25"
+              >
+                ⬇ 엑셀 다운로드
+              </button>
+            </div>
+
+            <div className="mb-4 flex gap-2">
+              {[
+                ['summary', '📊 총 결과'],
+                ['detail', '🔍 모델별 상세 (계산 과정)'],
+              ].map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => setTab(k as 'summary' | 'detail')}
+                  className={`rounded-lg border px-4 py-2 font-mono text-sm font-bold transition ${
+                    tab === k
+                      ? 'border-cyan-400 bg-cyan-400/15 text-cyan-300 shadow-[0_0_12px_rgba(103,232,249,0.4)]'
+                      : 'border-cyan-500/30 text-cyan-300/70 hover:bg-cyan-500/10'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {tab === 'summary' && (
+              <div className={`${panel} p-4`}>
+                <Corners />
+                <p className="mb-3 text-[11px] text-cyan-200/70">
+                  💡 모델별 최종 발주수량입니다. 빨간 칸은 발주가 필요 없는(또는
+                  데이터가 없는) 사이즈이고, 노란 "확인필요"는 판매 기간 내내
+                  품절이라 직접 확인이 필요한 칸입니다. 현재고가 부족해 이미
+                  놓친 판매분은 발주에 더하지 않습니다.
+                </p>
+                {results.map((res) => (
+                  <SummaryCard key={res.model} res={res} form={form} />
+                ))}
+              </div>
+            )}
+
+            {tab === 'detail' && detailRes && (
+              <div className={`${panel} p-4`}>
+                <Corners />
+                <div className="mb-4 flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-cyan-400">MODEL</span>
+                  {results.map((r) => (
+                    <button
+                      key={r.model}
+                      onClick={() => setDetailModel(r.model)}
+                      className={`rounded border px-3 py-1 font-mono text-sm font-bold transition ${
+                        detailRes.model === r.model
+                          ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                          : 'border-cyan-500/30 text-cyan-300/70 hover:bg-cyan-500/10'
+                      }`}
+                    >
+                      {r.model}
+                    </button>
+                  ))}
+                </div>
+                <ModelDetail res={detailRes} form={form} />
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+      <IronChatbot />
+      <FeedbackButton />
+    </div>
+  );
 }

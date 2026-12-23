@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #01111a;
+  --foreground: #d9faff;
 }
 
 @theme inline {
@@ -16,4 +16,325 @@ body {
   background: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
+}
+
+/* =====================================================
+   UI 효과 (초경량)
+   - 전체 화면 레이어 없음 / transform, opacity 만 사용
+   - 이벤트(업로드 완료, 호버)가 있을 때만 1회 재생
+   ===================================================== */
+:root {
+  --fx-cyan: 34, 211, 238;
+  --fx-violet: 165, 243, 252;
+}
+
+/* 1) 헤더 하단 빛줄기: 폭 100% x 높이 2px, 왼→오 이동 (transform 만) */
+.fx-headline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -14px;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(var(--fx-cyan), 0.18) 20%, rgba(var(--fx-cyan), 0.18) 80%, transparent);
+}
+.fx-headline::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 22%;
+  height: 100%;
+  will-change: transform;
+  transform: translate3d(-100%, 0, 0);
+  animation: fx-headline-move 5s linear infinite;
+  background: linear-gradient(90deg, transparent, rgba(var(--fx-violet), 0.9), #ecfeff 70%, rgb(var(--fx-cyan)), transparent);
+}
+@keyframes fx-headline-move {
+  0% { transform: translate3d(-100%, 0, 0); }
+  70% { transform: translate3d(460%, 0, 0); }
+  100% { transform: translate3d(460%, 0, 0); }
+}
+
+/* 패널 상단 라인 (정적) */
+.fx-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(var(--fx-cyan), 0.7), rgba(var(--fx-violet), 0.5), transparent);
+}
+
+/* 3) 업로드 박스: 드래그 중 점등 (정적 스타일) */
+.fx-drop {
+  transition: border-color 0.2s, box-shadow 0.2s, transform 0.2s;
+}
+.fx-drag {
+  box-shadow: 0 0 0 1px rgba(var(--fx-cyan), 0.9), 0 0 22px rgba(var(--fx-cyan), 0.45) !important;
+  transform: translateY(-2px);
+}
+/* 업로드 완료 순간: 링이 한 번 퍼지고 사라짐 (1회) */
+.fx-flash::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid rgb(var(--fx-cyan));
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: fx-ring 0.9s ease-out 1;
+}
+@keyframes fx-ring {
+  0% { opacity: 0.95; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1.06, 1.18); }
+}
+/* 체크 마크 아이콘 튕김 (1회) */
+.fx-pop {
+  animation: fx-pop 0.6s cubic-bezier(0.2, 1.6, 0.4, 1) 1;
+}
+@keyframes fx-pop {
+  0% { transform: scale(0.4); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+/* 5) 호버 반응: 호버한 요소 하나만 */
+main button:not(:disabled),
+.fx-panel {
+  transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+}
+main button:not(:disabled):hover {
+  transform: translateY(-1px);
+}
+main button:not(:disabled):active {
+  transform: translateY(0);
+}
+.fx-panel:hover {
+  border-color: rgba(var(--fx-cyan), 0.6);
+}
+
+/* JARVIS 스캔 빛줄기: 작은 띠 1개가 위→아래로 이동 (transform 만) */
+body::after {
+  content: "";
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: -160px;
+  height: 160px;
+  pointer-events: none;
+  z-index: 1;
+  background: linear-gradient(transparent, rgba(34, 211, 238, 0.07), transparent);
+  will-change: transform;
+  animation: fx-scan 7s linear infinite;
+}
+@keyframes fx-scan {
+  to { transform: translate3d(0, calc(100vh + 320px), 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  body::after { animation: none; display: none; }
+}
+
+/* 로고 링 회전 (로고 1개) */
+.fx-logo {
+  position: relative;
+}
+.fx-logo::before {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+  border: 1px dashed rgba(34, 211, 238, 0.55);
+  pointer-events: none;
+  will-change: transform;
+  animation: fx-spin 16s linear infinite;
+}
+.fx-logo::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  border-top-color: rgb(251, 191, 36);
+  border-right-color: rgba(251, 191, 36, 0.35);
+  pointer-events: none;
+  will-change: transform;
+  animation: fx-spin 6s linear infinite reverse;
+}
+@keyframes fx-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 아크 리액터 */
+.fx-reactor {
+  --rx-dur: 1.5s;
+  --rx-step: 0.15s;
+  width: 150px;
+  height: 150px;
+  border-radius: 9999px;
+  position: relative;
+}
+/* 발광: filter 대신 그라데이션 + opacity 애니메이션 (GPU 합성, 재계산 없음) */
+.fx-reactor::before,
+.im-chest-wrap::before {
+  content: "";
+  position: absolute;
+  inset: -45%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(34, 211, 238, 0.55), rgba(34, 211, 238, 0.22) 55%, transparent 100%);
+  pointer-events: none;
+  will-change: opacity;
+  animation: fx-rx-aura 3.2s ease-in-out infinite;
+}
+.fx-reactor svg { position: relative; }
+.fx-reactor svg {
+  display: block;
+  overflow: visible;
+}
+/* 코일이 한 바퀴 돌며 순서대로 점등 */
+.fx-rx-coil {
+  opacity: 0;
+  animation: fx-rx-chase var(--rx-dur) linear infinite;
+  animation-delay: calc(var(--i) * var(--rx-step));
+}
+@keyframes fx-rx-chase {
+  0% { opacity: 0.85; }
+  30% { opacity: 0; }
+  100% { opacity: 0; }
+}
+/* 코어 숨쉬기 + 빛 번짐 */
+.fx-rx-core { animation: fx-rx-core 2.4s ease-in-out infinite; }
+.fx-rx-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: fx-rx-halo 2.4s ease-in-out infinite;
+}
+@keyframes fx-rx-core {
+  0%, 100% { opacity: 0.8; }
+  50% { opacity: 1; }
+}
+@keyframes fx-rx-halo {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 0.95; transform: scale(1.25); }
+}
+/* 중심에서 퍼지는 파동 */
+.fx-rx-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation: fx-rx-ripple 2.8s ease-out infinite;
+}
+.fx-rx-ripple2 { animation-delay: 1.4s; }
+@keyframes fx-rx-ripple {
+  0% { opacity: 0.8; transform: scale(0.6); }
+  100% { opacity: 0; transform: scale(3); }
+}
+@keyframes fx-rx-aura {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+/* 업로드/계산 중: 코일이 빠르게 돌고 빛이 훨씬 밝아짐 */
+.fx-busy .fx-reactor {
+  --rx-dur: 0.5s;
+  --rx-step: 0.05s;
+}
+.fx-busy .fx-reactor::before { opacity: 1; animation: none; inset: -60%; }
+.fx-busy .fx-rx-core,
+.fx-busy .fx-rx-halo { animation-duration: 0.8s; }
+.fx-busy .fx-rx-ripple { animation-duration: 1.1s; }
+.fx-busy .fx-rx-ripple2 { animation-delay: 0.55s; }
+
+/* 계산 버튼 맥동 (활성화 시에만) */
+.fx-cta {
+  position: relative;
+}
+.fx-cta:enabled::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 0.8rem;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.8), 0 0 14px 2px rgba(34, 211, 238, 0.45);
+  will-change: opacity;
+  animation: fx-breathe 2.4s ease-in-out infinite;
+}
+@keyframes fx-breathe {
+  0%, 100% { opacity: 0.1; }
+  50% { opacity: 1; }
+}
+
+/* 로딩 바 (계산 중에만 표시됨) */
+.fx-loadbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.fx-loadbar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 30%;
+  background: linear-gradient(90deg, transparent, rgb(var(--fx-cyan)), #ffffff, rgb(var(--fx-violet)), transparent);
+  will-change: transform;
+  animation: fx-load 1.1s linear infinite;
+}
+@keyframes fx-load {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+
+/* 업로드/계산 중(.fx-busy): 상시 애니메이션 일시 정지 */
+.fx-busy .fx-logo::before,
+.fx-busy .fx-logo::after,
+.fx-busy .fx-headline::before {
+  animation-play-state: paused;
+}
+.fx-busy .fx-cta:enabled::after {
+  display: none;
+}
+
+/* Created by - 골드 시머 (왼쪽 -> 오른쪽) */
+.fx-created {
+  display: inline-block;
+  font-family: Consolas, ui-monospace, monospace;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.25em;
+  background: linear-gradient(110deg, #b45309 35%, #fde68a 48%, #fff 50%, #fde68a 52%, #b45309 65%);
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: fx-created-shine 3s linear infinite;
+  filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.45));
+}
+@keyframes fx-created-shine {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-created,
+  .fx-headline::before,
+  .fx-logo::before,
+  .fx-logo::after,
+  .fx-reactor,
+  .fx-rx-core,
+  .fx-rx-coil,
+  .fx-rx-halo,
+  .fx-rx-ripple,
+  .fx-cta:enabled::after,
+  .fx-loadbar::before,
+  .fx-flash::after,
+  .fx-pop {
+    animation: none !important;
+  }
 }
