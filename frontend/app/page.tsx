@@ -46,6 +46,7 @@ import {
 } from '@/types';
 import IronChatbot from '@/components/IronChatbot';
 import FeedbackButton from '@/components/FeedbackButton';
+import CalcGuideButton from '@/components/CalcGuideButton';
 
 interface SalesFile {
   name: string;
@@ -955,6 +956,13 @@ const ModelDetail = memo(function ModelDetail({
 export default function Home() {
   const [mode, setMode] = useState<Mode>('api');
   const [growth, setGrowth] = useState(1.2);
+  const [showCreated, setShowCreated] = useState(false);
+  const createdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toggleCreated = () => {
+    if (createdTimer.current) clearTimeout(createdTimer.current);
+    setShowCreated(true);
+    createdTimer.current = setTimeout(() => setShowCreated(false), 10000);
+  };
   const [form, setForm] = useState<OrderForm | null>(null);
   const [stockFiles, setStockFiles] = useState<NamedAoa[]>([]);
   const [statsFiles, setStatsFiles] = useState<NamedAoa[]>([]);
@@ -967,6 +975,33 @@ export default function Home() {
   const [results, setResults] = useState<ModelResult[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
+  const [busySec, setBusySec] = useState(0);
+  const [queueInfo, setQueueInfo] = useState({ pending: 0, avgMs: 1500 });
+  // 계산 중 경과 초와 BMS 대기열 현황(1초마다 조회, BMS 호출 아님)
+  useEffect(() => {
+    if (!busy) {
+      setBusySec(0);
+      setQueueInfo({ pending: 0, avgMs: 1500 });
+      return;
+    }
+    const t0 = Date.now();
+    let stop = false;
+    const tick = setInterval(() => setBusySec(Math.floor((Date.now() - t0) / 1000)), 1000);
+    const poll = async () => {
+      try {
+        const r = await fetch('/api/bms', { cache: 'no-store' });
+        const j = await r.json();
+        if (!stop) setQueueInfo({ pending: Number(j.pending) || 0, avgMs: Number(j.avgMs) || 1500 });
+      } catch {}
+    };
+    poll();
+    const pt = setInterval(poll, 2000);
+    return () => {
+      stop = true;
+      clearInterval(tick);
+      clearInterval(pt);
+    };
+  }, [busy]);
   const [warnIdx, setWarnIdx] = useState<number[]>([]);
   const [alertInfo, setAlertInfo] = useState<AlertInfo | null>(null);
   const [tab, setTab] = useState<'summary' | 'detail'>('summary');
@@ -1322,7 +1357,9 @@ export default function Home() {
   };
 
   /* ----- BMS API 방식 ----- */
+  const apiLock = useRef(false); // 더블클릭·엔터 연타 중복 호출 방지(즉시 잠금)
   const runApi = () => {
+    if (apiLock.current) return;
     if (!form) return;
     if (settingsInvalid()) return;
     const bad = models.filter((m) => {
@@ -1411,6 +1448,7 @@ export default function Home() {
 
     if (inboundMissing()) return;
     const inboundMap = buildInbound();
+    apiLock.current = true;
     return withBusy('BMS에서 데이터를 불러오는 중... (최대 수십 초)', async () => {
       setError('');
       setBusy('BMS 불러오는 중... 현재고');
@@ -1443,6 +1481,7 @@ export default function Home() {
       finish(res);
       } finally {
         setBusy('');
+        apiLock.current = false;
       }
     });
   };
@@ -1642,16 +1681,22 @@ export default function Home() {
         <div className="fixed inset-x-0 top-0 z-50 flex items-center justify-center gap-3 border-b border-cyan-400/60 bg-slate-950 px-4 py-2 font-mono text-sm text-cyan-300">
           <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
           {busy}
+          {busySec > 0 && <span className="text-cyan-200/80">· {busySec}초 경과</span>}
+          {queueInfo.pending >= 2 && (
+            <span className="text-amber-300">
+              · 다른 사용자 {queueInfo.pending - 1}명 처리 중, 예상 대기 약 {Math.max(1, Math.round(((queueInfo.pending - 1) * queueInfo.avgMs) / 1000))}초
+            </span>
+          )}
           <span className="fx-loadbar" aria-hidden="true" />
         </div>
       )}
 
       <main className="mx-auto max-w-5xl">
         <header className="fx-header relative mb-8 text-center">
-          <p className="mb-3">
-            <span className="fx-created">Created by 최준식</span>
+          <p className="mb-3 h-5">
+            {showCreated && <span className="fx-created">Created by 최준식</span>}
           </p>
-          <div className="fx-reactor mx-auto mb-5" aria-hidden="true">
+          <div className="fx-reactor mx-auto mb-5">
             <svg viewBox="0 0 200 200" width="100%" height="100%">
               <defs>
                 <radialGradient id="rx-core" cx="50%" cy="50%" r="50%">
@@ -1702,6 +1747,16 @@ export default function Home() {
               <circle cx="100" cy="100" r="30" fill="none" stroke="#67e8f9" strokeWidth="2" className="fx-rx-ripple fx-rx-ripple2" />
               <circle cx="100" cy="100" r="40" fill="url(#rx-halo)" className="fx-rx-halo" />
               <circle cx="100" cy="100" r="20" fill="url(#rx-core)" className="fx-rx-core" />
+              <circle
+                cx="100"
+                cy="100"
+                r="28"
+                fill="transparent"
+                style={{ pointerEvents: 'all', cursor: 'pointer' }}
+                onClick={toggleCreated}
+                role="button"
+                aria-label="만든이 보기"
+              />
             </svg>
           </div>
           <h1
@@ -2238,6 +2293,7 @@ export default function Home() {
       </main>
       <IronChatbot />
       <FeedbackButton />
+      <CalcGuideButton />
     </div>
   );
 }

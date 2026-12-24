@@ -12,6 +12,7 @@ interface Msg {
   text: string;
   chips?: Chip[];
   chipsTitle?: string;
+  home?: boolean;
 }
 
 const GREETING: Msg = {
@@ -32,6 +33,7 @@ const GREETING: Msg = {
   ].join('\n'),
   chips: START_CHIPS,
   chipsTitle: '💬 추천 질문',
+  home: true,
 };
 
 const CIRCLED = '①②③④⑤⑥⑦⑧⑨⑩';
@@ -157,6 +159,16 @@ export default function IronChatbot() {
     send(t, () => answer(t, lastTopic.current, lastText.current));
   };
 
+  const goHome = () => {
+    if (typing) return;
+    lastTopic.current = null;
+    lastText.current = '';
+    setMsgs((m) => [
+      ...m,
+      { from: 'bot', text: '처음으로 돌아왔어요. 궁금한 걸 골라 주세요.', chips: START_CHIPS, chipsTitle: '💬 추천 질문', home: true },
+    ]);
+  };
+
   const clickChip = (c: Chip) => {
     if (c.cid && c.facet) send(c.label, () => answerFor(c.cid!, c.facet!));
     else ask(c.label);
@@ -176,7 +188,7 @@ export default function IronChatbot() {
           <div className="im-head">
             <div className="im-head-title">
               <span className="im-dot" />
-              <span>J.A.R.V.I.S. 발주 도우미</span>
+              <span>발주 도우미</span>
             </div>
             <button className="im-close" onClick={() => setOpen(false)} aria-label="닫기">
               ✕
@@ -197,6 +209,11 @@ export default function IronChatbot() {
                         {c.label}
                       </button>
                     ))}
+                    {!m.home && (
+                      <button className="im-chip im-chip-home" onClick={goHome}>
+                        🏠 처음으로
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

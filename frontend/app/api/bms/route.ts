@@ -13,7 +13,43 @@ const PATHS: Record<string, string> = {
 const fail = (msg: string, status = 500) =>
   NextResponse.json({ error: msg }, { status });
 
+// BMS 호출 대기열: 여러 사용자가 동시에 눌러도 BMS에는 한 번에 한 건씩만 나간다(가이드 3번).
+// 앞 호출의 응답(또는 오류)이 끝난 뒤에 다음 호출을 시작한다.
+const g = globalThis as any;
+let queueTail: Promise<unknown> = g.__bmsQueueTail ?? Promise.resolve();
+
+function enqueue<T>(task: () => Promise<T>): Promise<T> {
+  const run = queueTail.then(task, task);
+  queueTail = run.catch(() => undefined);
+  g.__bmsQueueTail = queueTail;
+  return run;
+}
+
+// 대기 현황: 줄에 서 있는(실행 중 포함) 요청 수와 최근 평균 처리시간(ms)
+if (g.__bmsPending === undefined) g.__bmsPending = 0;
+if (g.__bmsAvgMs === undefined) g.__bmsAvgMs = 1500;
+
+export async function GET() {
+  return Response.json({ pending: g.__bmsPending, avgMs: Math.round(g.__bmsAvgMs) });
+}
+
 export async function POST(req: NextRequest) {
+  g.__bmsPending += 1;
+  try {
+    return await enqueue(async () => {
+      const t0 = Date.now();
+      try {
+        return await handle(req);
+      } finally {
+        g.__bmsAvgMs = g.__bmsAvgMs * 0.7 + (Date.now() - t0) * 0.3;
+      }
+    });
+  } finally {
+    g.__bmsPending = Math.max(0, g.__bmsPending - 1);
+  }
+}
+
+async function handle(req: NextRequest) {
   const usr = (process.env.BMS_USR_ID ?? '').trim();
   const key = (process.env.BMS_API_KEY ?? '').trim();
   const base = (process.env.BMS_BASE_URL ?? '').trim().replace(/\/+$/, '');
