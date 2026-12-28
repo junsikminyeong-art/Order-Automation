@@ -29,28 +29,15 @@ const toDay = (v: any): number | null => {
   return Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000);
 };
 
-/** 현재고: ZZ/공용 합산 (useStock) */
-export async function fetchStock(
-  models: string[],
-  stDd: string
-): Promise<Map<string, number>> {
-  const list = await callBms('stock', { stDd }, models);
-  const map = new Map<string, number>();
-  for (const it of list) {
-    const n = num(it.useStock);
-    if (n === null) continue;
-    const { model, color } = splitCode(String(it.model), true);
-    const key = makeKey(model, color, String(it.unitNm));
-    map.set(key, (map.get(key) ?? 0) + n);
-  }
-  return map;
-}
-
-/** 판매수량(1기): ZZ/공용 합산 (salesQty) */
+/**
+ * 판매수량(1기): ZZ/공용 합산 (salesQty)
+ * 같은 응답의 useStock(오늘 기준 현재고, 판매 구간과 무관)을 stockInto에 누적한다.
+ */
 export async function fetchSales(
   model: string,
   stDd: string,
-  endDd: string
+  endDd: string,
+  stockInto: Map<string, number>
 ): Promise<Map<string, number>> {
   const list = await callBms(
     'sales',
@@ -59,6 +46,12 @@ export async function fetchSales(
   );
   const map = new Map<string, number>();
   for (const it of list) {
+    const st = num(it.useStock);
+    if (st !== null) {
+      const s = splitCode(String(it.model), true);
+      const sk = makeKey(s.model, s.color, String(it.unitNm));
+      stockInto.set(sk, (stockInto.get(sk) ?? 0) + st);
+    }
     const n = num(it.salesQty);
     if (n === null) continue;
     const { model: m, color } = splitCode(String(it.model));

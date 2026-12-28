@@ -33,7 +33,6 @@ import { exportWorkbook } from '@/lib/export';
 import {
   fetchSales,
   fetchStats,
-  fetchStock,
   pruneSales,
 } from '@/lib/bmsApi';
 import {
@@ -1451,15 +1450,15 @@ export default function Home() {
     apiLock.current = true;
     return withBusy('BMS에서 데이터를 불러오는 중... (최대 수십 초)', async () => {
       setError('');
-      setBusy('BMS 불러오는 중... 현재고');
+      setBusy('BMS 불러오는 중...');
       try {
-      const stock = await fetchStock(models, yesterdayStr());
+      const stock = new Map<string, number>();
       const stats = new Map<string, StatEntry>();
       const res: ModelResult[] = [];
       for (const m of models) {
         const p = apiPeriods[m];
         setBusy(`BMS 불러오는 중... ${m} 판매수량`);
-        const rawSales = await fetchSales(m, p.start, p.end);
+        const rawSales = await fetchSales(m, p.start, p.end, stock);
         setBusy(`BMS 불러오는 중... ${m} 품절이력`);
         const o = oosPeriods[m];
         await fetchStats(m, o.start, o.end, stats);
