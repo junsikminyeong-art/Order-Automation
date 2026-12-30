@@ -33,13 +33,67 @@ export async function GET() {
   return Response.json({ pending: g.__bmsPending, avgMs: Math.round(g.__bmsAvgMs) });
 }
 
+// 응답 캐시: 같은 조회(API 종류 + 모델 + 조회기간 등 요청 내용)가 다시 오면 BMS를 부르지 않고 저장해 둔 값을 준다.
+// 모델, 기간, API 종류 중 하나라도 다르면 키가 달라서 새로 조회한다. 성공한 응답만 저장한다.
+// 캐시 대상은 판매수량 API(sales)뿐이고 저장 시간은 10분이다. 다른 API는 항상 BMS를 호출한다.
+const TTL_MS: Record<string, number> = {
+  sales: 10 * 60 * 1000, // 판매수량 API만 캐시, 10분
+};
+const CACHE_MAX = 500;
+if (!g.__bmsCache) g.__bmsCache = new Map<string, { at: number; list: any[] }>();
+const cache: Map<string, { at: number; list: any[] }> = g.__bmsCache;
+
+function cacheKey(payload: any): string {
+  const models = Array.isArray(payload?.models)
+    ? payload.models.map((m: any) => String(m).toUpperCase()).sort()
+    : [];
+  const body = payload?.body ?? {};
+  const sortedBody = Object.keys(body)
+    .sort()
+    .map((k) => `${k}=${JSON.stringify(body[k])}`)
+    .join('&');
+  return `${String(payload?.type)}|${models.join(',')}|${sortedBody}`;
+}
+
 export async function POST(req: NextRequest) {
   g.__bmsPending += 1;
   try {
+    // 본문은 한 번만 읽을 수 있어서 먼저 읽고, handle에는 복제본을 넘긴다.
+    let payload: any = null;
+    try {
+      payload = await req.clone().json();
+    } catch {
+      payload = null;
+    }
+    const type = String(payload?.type);
+    const key = payload && TTL_MS[type] ? cacheKey(payload) : '';
+
     return await enqueue(async () => {
+      // 대기열 안에서 확인해야, 같은 조회가 동시에 와도 앞 요청이 끝난 뒤 캐시를 쓴다.
+      if (key) {
+        const hit = cache.get(key);
+        if (hit && Date.now() - hit.at < TTL_MS[type]) {
+          return NextResponse.json({ list: hit.list, cached: true, cachedAt: hit.at });
+        }
+      }
       const t0 = Date.now();
       try {
-        return await handle(req);
+        const res = await handle(req);
+        if (key && res.ok) {
+          try {
+            const data = await res.clone().json();
+            if (Array.isArray(data?.list)) {
+              if (cache.size >= CACHE_MAX) {
+                const oldest = cache.keys().next().value;
+                if (oldest !== undefined) cache.delete(oldest);
+              }
+              cache.set(key, { at: Date.now(), list: data.list });
+            }
+          } catch {
+            /* 캐시 저장 실패는 무시 */
+          }
+        }
+        return res;
       } finally {
         g.__bmsAvgMs = g.__bmsAvgMs * 0.7 + (Date.now() - t0) * 0.3;
       }
