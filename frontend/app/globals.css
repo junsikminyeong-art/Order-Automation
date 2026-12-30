@@ -334,7 +334,26 @@ body::after {
   .fx-cta:enabled::after,
   .fx-loadbar::before,
   .fx-flash::after,
-  .fx-pop {
+  .fx-pop,
+  .fx-notice {
     animation: none !important;
+  }
+}
+
+/* 중복 클릭 안내 - 깜빡 강조 */
+.fx-notice {
+  font-size: 17px;
+  font-weight: 900;
+  color: #fff;
+  letter-spacing: 0.3px;
+  animation: fx-notice-pulse 1.6s ease-in-out infinite;
+}
+.fx-notice b {
+  color: #fb7185;
+}
+@keyframes fx-notice-pulse {
+  50% {
+    text-shadow: 0 0 12px rgba(251, 113, 133, 0.9);
+    transform: scale(1.03);
   }
 }
