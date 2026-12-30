@@ -2191,7 +2191,7 @@ export default function Home() {
             {mode === 'api' ? '⚡ 발주 계산하기' : '⚡ 발주 계산하기'}
           </button>
           <p className="fx-notice mt-3 text-center">
-            불필요한 중복 클릭은 삼가주세요!{' '}
+            발주 계산하기 버튼의 불필요한 중복 클릭은 삼가주세요!{' '}
             <b>BMS가 아야해요 🥲</b>
           </p>
           {!canRun && (
