@@ -2190,6 +2190,10 @@ export default function Home() {
           >
             {mode === 'api' ? '⚡ 발주 계산하기' : '⚡ 발주 계산하기'}
           </button>
+          <p className="mt-3 text-center text-sm text-slate-300">
+            불필요한 중복 클릭은 삼가주세요!{' '}
+            <b className="text-cyan-300">BMS가 아야해요 🥲</b>
+          </p>
           {!canRun && (
             <p className="mt-2 text-center font-mono text-xs text-slate-500">
               {mode === 'api'
