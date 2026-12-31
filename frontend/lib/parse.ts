@@ -7,9 +7,9 @@ const norm = (v: any) =>
     .replace(/／/g, '/')
     .toUpperCase();
 
-// 28W/30L 형태 + 알파벳 사이즈(XS, S, M, L, XL, 2XL, 3XL, 4XL, FREE 등)
+// 28W/30L 형태 + 알파벳 사이즈(XS, S, M, L, XL, 2XL, 3XL, 4XL, FREE 등) + 신발 mm 사이즈(100~349, 예: 250, 255)
 export const SIZE_RE =
-  /^(\d+W\/\d+L|[2-9]?X{0,3}[SML]|XS|\d?XL|XXL|XXXL|F|FREE|FR|OS|ONESIZE)$/;
+  /^(\d+W\/\d+L|[2-9]?X{0,3}[SML]|XS|\d?XL|XXL|XXXL|F|FREE|FR|OS|ONESIZE|[1-3]\d{2})$/;
 const CODE_RE = /^[A-Z]+-[A-Z0-9]+-[A-Z0-9-]+$/;
 
 export function splitCode(
