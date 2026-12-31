@@ -1228,18 +1228,29 @@ export default function Home() {
   const updateSetting = useCallback(
     (m: string, patch: Partial<ModelSetting>) =>
       setSettings((p) => {
-        const next = { ...p[m], ...patch };
-        // 시즌을 처음 입력했고 발주 대상이 비어 있으면 다음 시즌으로 채워 준다
+        const prev = p[m];
+        const next = { ...prev, ...patch };
+        // 시즌을 입력하면 발주 대상을 다음 시즌으로 채워 준다.
+        // 발주 대상이 비어 있거나 이전 시즌으로 자동 채운 값 그대로일 때만 갱신하고,
+        // 사용자가 직접 고친 값은 건드리지 않는다. (예: 종료월 12를 치다가 1에서 채워진 경우 보정)
         if (
           ('seasonStart' in patch || 'seasonEnd' in patch) &&
-          validSeason(next.seasonStart, next.seasonEnd) &&
-          !next.targetStart &&
-          !next.targetEnd
+          validSeason(next.seasonStart, next.seasonEnd)
         ) {
-          Object.assign(
-            next,
-            targetFor(todayStr(), next.seasonStart, next.seasonEnd)
-          );
+          const isEmpty = !next.targetStart && !next.targetEnd;
+          let isAuto = false;
+          if (prev && validSeason(prev.seasonStart, prev.seasonEnd)) {
+            const old = targetFor(todayStr(), prev.seasonStart, prev.seasonEnd);
+            isAuto =
+              prev.targetStart === old.targetStart &&
+              prev.targetEnd === old.targetEnd;
+          }
+          if (isEmpty || isAuto) {
+            Object.assign(
+              next,
+              targetFor(todayStr(), next.seasonStart, next.seasonEnd)
+            );
+          }
         }
         return { ...p, [m]: next };
       }),
